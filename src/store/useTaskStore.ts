@@ -620,8 +620,18 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         sections: s.sections.filter((x) => x.id !== id),
         tasks: s.tasks.map((t) => movedById.get(t.id) ?? t),
       }))
-      upsertTasks('sync.moveOutOfDeleted', moved)
-      sync('sync.deleteSection', (db) => db.from('sections').delete().eq('id', id))
+      // The database deletes whatever tasks are still in a deleted section, so this is one write
+      // that stops at the first failure: never delete the section unless its tasks are out.
+      sync('sync.deleteSection', async (db) => {
+        if (moved.length > 0) {
+          const { error } = await db.from('tasks').upsert(moved)
+          if (error) return { error }
+        }
+        // Tasks this tab didn't know were there: just added elsewhere, or an earlier move failed.
+        const { error } = await db.from('tasks').update({ section_id: fallback.id }).eq('section_id', id)
+        if (error) return { error }
+        return db.from('sections').delete().eq('id', id)
+      })
     },
 
     reorderSections: (orderedIds) => {

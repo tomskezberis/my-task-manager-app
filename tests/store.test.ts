@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getBoardIdFromUrl } from '../src/lib/board'
 import { BOARD, moveTo, rule, section, task } from './helpers/builders'
-import { installFakeSupabase, type FakeSupabase } from './helpers/fakeSupabase'
+import { installFakeSupabase, type FakeSupabase, type LoggedRequest } from './helpers/fakeSupabase'
 import { openStore, settle, useFakeClock } from './helpers/loadStore'
 
 let server: FakeSupabase
@@ -209,15 +209,40 @@ describe('sections', () => {
     ])
   })
 
-  // KNOWN BUG, not yet fixed: the section is deleted even though moving its tasks out failed, and
-  // the database then deletes those tasks with it. Change `it.fails` to `it` with the fix.
-  it.fails('keeps the tasks of a deleted section when moving them fails', async () => {
+  it.each([
+    ['moving its tasks', (r: LoggedRequest) => r.method === 'POST' && r.table === 'tasks'],
+    ['checking for other tasks', (r: LoggedRequest) => r.method === 'PATCH' && r.table === 'tasks'],
+    ['deleting it', (r: LoggedRequest) => r.method === 'DELETE' && r.table === 'sections'],
+  ])('keeps the section and its tasks when %s fails', async (_step, request) => {
+    const store = await openBoard(task('a', 'later'))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    server.failNext(request)
+    store.state().deleteSection('later')
+    await settle()
+    expect(server.row('sections', 'later')).toBeDefined()
+    expect(server.row('tasks', 'a')).toBeDefined()
+    expect(store.state().sections.map((s) => s.id)).toContain('later')
+    expect(store.state().tasks.map((t) => t.id)).toEqual(['a'])
+    expect(store.state().syncError?.action).toBe('sync.deleteSection')
+  })
+
+  it('keeps a task someone else just added to the deleted section', async () => {
+    const store = await openBoard()
+    server.put('tasks', task('theirs', 'later'))
+    store.state().deleteSection('later')
+    await settle()
+    expect(server.row('sections', 'later')).toBeUndefined()
+    expect(server.row('tasks', 'theirs')).toMatchObject({ section_id: 'today' })
+  })
+
+  it('keeps a task whose earlier move out of the section failed', async () => {
     const store = await openBoard(task('a', 'later'))
     vi.spyOn(console, 'error').mockImplementation(() => {})
     server.failNext((r) => r.method === 'POST' && r.table === 'tasks')
+    store.state().moveTask('a', 'today', 0)
     store.state().deleteSection('later')
     await settle()
-    expect(server.row('tasks', 'a')).toBeDefined()
+    expect(server.row('tasks', 'a')).toMatchObject({ section_id: 'today' })
   })
 })
 
