@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { sortSections, useTaskStore } from '../store/useTaskStore'
+import { useT } from '../i18n/useT'
 import type { Section } from '../types/task'
 import SortableTask from './dnd/SortableTask'
 import TaskDndProvider from './dnd/TaskDndProvider'
@@ -32,6 +33,7 @@ function BoardColumns() {
 }
 
 function BoardColumn({ section }: { section: Section }) {
+  const t = useT()
   const { columns, activeId, overSectionId } = useTaskDnd()
   const openTaskId = useTaskStore((s) => s.openTaskId)
   const { setNodeRef } = useSectionDroppable(section.id)
@@ -58,7 +60,7 @@ function BoardColumn({ section }: { section: Section }) {
           ))}
         </SortableContext>
         {tasks.length === 0 && section.is_locked && (
-          <p className="px-1 py-2 text-xs text-neutral-400">Tasks assigned to you will show up here.</p>
+          <p className="px-1 py-2 text-xs text-neutral-400">{t('section.intakeEmpty')}</p>
         )}
       </div>
 

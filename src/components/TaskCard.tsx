@@ -45,7 +45,7 @@ export default function TaskCard({ task, selected = false, sortable, overlay = f
       aria-current={selected || undefined}
       onClick={() => !overlay && openTask(task.id)}
       onKeyDown={onKeyDown}
-      className={`cursor-pointer rounded-lg border bg-white p-2.5 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${look}`}
+      className={`cursor-pointer rounded-lg border bg-surface p-2.5 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${look}`}
     >
       <div className="flex items-start gap-2">
         <span className="mt-[5px] flex">

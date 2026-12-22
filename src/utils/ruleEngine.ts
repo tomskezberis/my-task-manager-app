@@ -1,5 +1,6 @@
 import { addDays, isAfter, isBefore, isSameDay, parseISO, startOfDay } from 'date-fns'
-import type { Rule, RuleCondition, Section, Task, TaskPatch } from '../types/task'
+import type { Translate } from '../i18n/translations'
+import type { Rule, RuleAction, RuleCondition, Section, Task, TaskPatch } from '../types/task'
 
 /** A change the engine wants to make to one task. Pure data: the store applies and syncs it. */
 export interface RuleEffect {
@@ -13,6 +14,10 @@ function dueDate(task: Task): Date | null {
 }
 
 export function matchesCondition(task: Task, condition: RuleCondition, now: Date): boolean {
+  if (condition.type === 'is_completed') return task.is_completed
+  // Every other condition is about work still to do.
+  if (task.is_completed) return false
+
   const today = startOfDay(now)
   const due = dueDate(task)
 
@@ -31,6 +36,11 @@ export function matchesCondition(task: Task, condition: RuleCondition, now: Date
   }
 }
 
+/** Whether an action can do anything for tasks matching this condition. */
+export function isUsefulCombination(condition: RuleCondition, action: RuleAction): boolean {
+  return !(condition.type === 'is_completed' && action.type === 'mark_complete')
+}
+
 /** Returns the patch a rule's action would apply, or null when it would change nothing. */
 function actionPatch(task: Task, rule: Rule, sectionIds: Set<string>, now: Date): TaskPatch | null {
   const { action } = rule
@@ -46,7 +56,8 @@ function actionPatch(task: Task, rule: Rule, sectionIds: Set<string>, now: Date)
 
 /**
  * Evaluates enabled rules against tasks. For each task the first matching rule (by position) wins.
- * Completed tasks and unread tasks still waiting in the intake section are left alone.
+ * Completed tasks only match `is_completed` rules. Unread tasks still waiting in the intake
+ * section are left alone until someone opens them.
  * Pass `onlyTaskIds` to evaluate a subset (e.g. the task that was just updated).
  */
 export function evaluateRules(
@@ -65,7 +76,6 @@ export function evaluateRules(
 
   for (const task of tasks) {
     if (onlyTaskIds && !onlyTaskIds.has(task.id)) continue
-    if (task.is_completed) continue
     if (task.is_unread && lockedIds.has(task.section_id)) continue
 
     const rule = active.find((r) => matchesCondition(task, r.condition, now))
@@ -78,15 +88,14 @@ export function evaluateRules(
   return effects
 }
 
-export function describeCondition(condition: RuleCondition): string {
+/** Human-readable condition, in the current interface language. */
+export function describeCondition(condition: RuleCondition, t: Translate): string {
   switch (condition.type) {
-    case 'due_today':
-      return 'When due date is today'
-    case 'overdue':
-      return 'When task is overdue'
     case 'due_within_days':
-      return `When due in the next ${condition.days} days`
+      return t('rules.cond.due_within_days', { count: condition.days })
     case 'has_project':
-      return `When task is in project "${condition.project}"`
+      return t('rules.cond.has_project', { project: condition.project })
+    default:
+      return t(`rules.cond.${condition.type}`)
   }
 }

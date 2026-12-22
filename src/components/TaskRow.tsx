@@ -1,4 +1,5 @@
 import type { KeyboardEvent } from 'react'
+import { useT } from '../i18n/useT'
 import { useTaskStore } from '../store/useTaskStore'
 import type { Task } from '../types/task'
 import type { SortableBindings } from './dnd/SortableTask'
@@ -14,6 +15,7 @@ interface TaskRowProps {
 }
 
 export default function TaskRow({ task, selected = false, sortable, overlay = false }: TaskRowProps) {
+  const t = useT()
   const openTask = useTaskStore((s) => s.openTask)
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -26,12 +28,12 @@ export default function TaskRow({ task, selected = false, sortable, overlay = fa
   }
 
   const look = overlay
-    ? 'rounded-md border border-neutral-200 bg-white shadow-lg ring-1 ring-black/5 cursor-grabbing'
+    ? 'rounded-md border border-neutral-200 bg-surface shadow-lg ring-1 ring-black/5 cursor-grabbing'
     : sortable?.isDragging
       ? 'bg-blue-50/60 opacity-40'
       : selected
         ? 'bg-blue-50'
-        : 'bg-white hover:bg-neutral-50'
+        : 'bg-surface hover:bg-neutral-50'
 
   return (
     <div
@@ -61,7 +63,7 @@ export default function TaskRow({ task, selected = false, sortable, overlay = fa
         >
           {task.title}
         </p>
-        {task.assigned_by && <p className="truncate text-xs text-neutral-500">From {task.assigned_by}</p>}
+        {task.assigned_by && <p className="truncate text-xs text-neutral-500">{t('task.from', { name: task.assigned_by })}</p>}
       </div>
 
       <div className="flex shrink-0 items-center gap-1">

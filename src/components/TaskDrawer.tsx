@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Calendar, Check, Columns3, Lock, Plus, Tag, Trash, UserRound, Users, X } from 'lucide-react'
-import { sortSections, useTaskStore } from '../store/useTaskStore'
+import { sectionLabel } from '../i18n/translations'
+import { useT } from '../i18n/useT'
+import { allProjectNames, sortSections, useTaskStore } from '../store/useTaskStore'
 import type { Task } from '../types/task'
 import { projectColor } from '../utils/projectColor'
 
@@ -62,7 +64,7 @@ export default function TaskDrawer() {
     <div className="fixed inset-0 z-40" aria-hidden={!entered}>
       <div
         onClick={close}
-        className={`absolute inset-0 bg-neutral-900/20 transition-opacity duration-200 ${
+        className={`absolute inset-0 bg-neutral-900/20 dark:bg-black/50 transition-opacity duration-200 ${
           entered ? 'opacity-100' : 'opacity-0'
         }`}
       />
@@ -70,7 +72,7 @@ export default function TaskDrawer() {
         role="dialog"
         aria-modal="true"
         aria-labelledby="task-drawer-title"
-        className={`absolute inset-y-0 right-0 flex w-full max-w-lg flex-col border-l border-neutral-200 bg-white shadow-xl transition-transform duration-200 ease-out ${
+        className={`absolute inset-y-0 right-0 flex w-full max-w-lg flex-col border-l border-neutral-200 bg-surface shadow-xl transition-transform duration-200 ease-out ${
           entered ? 'translate-x-0' : 'translate-x-full'
         }`}
       >
@@ -84,6 +86,7 @@ export default function TaskDrawer() {
 // ---------------------------------------------------------------------------
 
 function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
+  const t = useT()
   const sections = useTaskStore((s) => s.sections)
   const allTasks = useTaskStore((s) => s.tasks)
   const updateTask = useTaskStore((s) => s.updateTask)
@@ -92,10 +95,8 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
   const toggleTaskComplete = useTaskStore((s) => s.toggleTaskComplete)
 
   const sortedSections = useMemo(() => sortSections(sections), [sections])
-  const knownProjects = useMemo(
-    () => [...new Set(allTasks.flatMap((t) => t.projects))].sort((a, b) => a.localeCompare(b)),
-    [allTasks],
-  )
+  const projectRows = useTaskStore((s) => s.projectRows)
+  const knownProjects = useMemo(() => allProjectNames(allTasks, projectRows), [allTasks, projectRows])
 
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
@@ -153,34 +154,34 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
           }`}
         >
           <Check className="size-4" aria-hidden />
-          {task.is_completed ? 'Completed' : 'Mark complete'}
+          {t(task.is_completed ? 'drawer.completed' : 'task.markComplete')}
         </button>
 
         <div className="ml-auto flex items-center gap-1">
           {confirmingDelete ? (
             <>
-              <span className="mr-1 text-xs text-neutral-600">Delete this task for everyone?</span>
+              <span className="mr-1 text-xs text-neutral-600">{t('drawer.confirmDelete')}</span>
               <button
                 type="button"
                 onClick={() => deleteTask(task.id)}
                 className="rounded bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-700"
               >
-                Delete
+                {t('common.delete')}
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmingDelete(false)}
                 className="rounded px-2 py-1 text-xs text-neutral-600 hover:bg-neutral-100"
               >
-                Cancel
+                {t('common.cancel')}
               </button>
             </>
           ) : (
             <button
               type="button"
               onClick={() => setConfirmingDelete(true)}
-              aria-label="Delete task"
-              title="Delete task"
+              aria-label={t('drawer.deleteTask')}
+              title={t('drawer.deleteTask')}
               className="rounded p-1.5 text-neutral-500 hover:bg-red-50 hover:text-red-600"
             >
               <Trash className="size-4" aria-hidden />
@@ -190,8 +191,8 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
             ref={closeButton}
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            title="Close (Esc)"
+            aria-label={t('common.close')}
+            title={t('common.closeEsc')}
             className="rounded p-1.5 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-800"
           >
             <X className="size-4" aria-hidden />
@@ -215,13 +216,14 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
           <p>
             {isPrivate ? (
               <>
-                <span className="font-medium">Private to you.</span> This task isn't in any project, so it
-                only appears in My Tasks. Add a project to share it.
+                <span className="font-medium">{t('drawer.privateTitle')}</span> {t('drawer.privateBody')}
               </>
             ) : (
               <>
-                <span className="font-medium">Shared via {task.projects.join(', ')}.</span> Anyone working
-                in {task.projects.length === 1 ? 'this project' : 'these projects'} can see it.
+                <span className="font-medium">
+                  {t('drawer.sharedTitle', { projects: task.projects.join(', ') })}
+                </span>{' '}
+                {t('drawer.sharedBody', { count: task.projects.length })}
               </>
             )}
           </p>
@@ -242,31 +244,31 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
               }}
               rows={1}
               maxLength={200}
-              aria-label="Task title"
+              aria-label={t('drawer.title')}
               className={`field-sizing-content w-full resize-none rounded-md border border-transparent px-2 py-1 -mx-2 text-xl font-semibold outline-none hover:border-neutral-200 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 ${
                 task.is_completed ? 'text-neutral-400 line-through' : 'text-neutral-900'
               }`}
             />
             {task.assigned_by && (
-              <p className="mt-1 text-xs text-neutral-500">Assigned by {task.assigned_by}</p>
+              <p className="mt-1 text-xs text-neutral-500">{t('drawer.assignedBy', { name: task.assigned_by })}</p>
             )}
           </div>
 
           <dl className="grid grid-cols-[7.5rem_1fr] items-center gap-x-3 gap-y-3 text-sm">
-            <Field icon={<UserRound className="size-4" aria-hidden />} label="Assignee" htmlFor="td-assignee">
+            <Field icon={<UserRound className="size-4" aria-hidden />} label={t('drawer.assignee')} htmlFor="td-assignee">
               <input
                 id="td-assignee"
                 value={assignee}
                 onChange={(e) => setAssignee(e.target.value)}
                 onBlur={commitAssignee}
                 onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-                placeholder="Unassigned"
+                placeholder={t('drawer.unassigned')}
                 maxLength={40}
                 className={inputClass}
               />
             </Field>
 
-            <Field icon={<Calendar className="size-4" aria-hidden />} label="Due date" htmlFor="td-due">
+            <Field icon={<Calendar className="size-4" aria-hidden />} label={t('drawer.dueDate')} htmlFor="td-due">
               <div className="flex items-center gap-1">
                 <input
                   id="td-due"
@@ -289,8 +291,8 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
                   <button
                     type="button"
                     onClick={() => updateTask(task.id, { due_date: null })}
-                    aria-label="Clear due date"
-                    title="Clear due date"
+                    aria-label={t('drawer.clearDue')}
+                    title={t('drawer.clearDue')}
                     className="rounded p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
                   >
                     <X className="size-4" aria-hidden />
@@ -299,7 +301,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
               </div>
             </Field>
 
-            <Field icon={<Columns3 className="size-4" aria-hidden />} label="Section" htmlFor="td-section">
+            <Field icon={<Columns3 className="size-4" aria-hidden />} label={t('drawer.section')} htmlFor="td-section">
               <select
                 id="td-section"
                 value={task.section_id}
@@ -309,13 +311,13 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
               >
                 {sortedSections.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.name}
+                    {sectionLabel(s, t)}
                   </option>
                 ))}
               </select>
             </Field>
 
-            <Field icon={<Tag className="size-4" aria-hidden />} label="Projects" htmlFor="td-project" alignTop>
+            <Field icon={<Tag className="size-4" aria-hidden />} label={t('drawer.projects')} htmlFor="td-project" alignTop>
               <div className="flex flex-wrap items-center gap-1.5">
                 {task.projects.map((p) => (
                   <span
@@ -326,7 +328,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
                     <button
                       type="button"
                       onClick={() => removeProject(p)}
-                      aria-label={`Remove ${p}`}
+                      aria-label={t('drawer.removeProject', { name: p })}
                       className="rounded-full p-0.5 hover:bg-black/10"
                     >
                       <X className="size-3" aria-hidden />
@@ -351,7 +353,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
                       }
                     }}
                     list="td-project-options"
-                    placeholder={isPrivate ? 'Add a project' : 'Add another'}
+                    placeholder={t(isPrivate ? 'drawer.addProject' : 'drawer.addAnother')}
                     maxLength={40}
                     className="w-32 rounded-md border border-dashed border-neutral-300 px-2 py-0.5 text-xs outline-none placeholder:text-neutral-400 focus:border-solid focus:border-blue-500"
                   />
@@ -365,7 +367,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
                   {projectDraft.trim() && (
                     <button
                       type="submit"
-                      aria-label="Add project"
+                      aria-label={t('drawer.addProjectButton')}
                       className="ml-1 rounded p-0.5 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-800"
                     >
                       <Plus className="size-4" aria-hidden />
@@ -378,7 +380,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
 
           <div>
             <label htmlFor="td-description" className="mb-1.5 block text-sm font-medium text-neutral-700">
-              Description
+              {t('drawer.description')}
             </label>
             <textarea
               id="td-description"
@@ -386,7 +388,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
               onChange={(e) => setDescription(e.target.value)}
               onBlur={commitDescription}
               rows={5}
-              placeholder="Add more detail…"
+              placeholder={t('drawer.descriptionPlaceholder')}
               className="w-full resize-y rounded-md border border-neutral-200 px-3 py-2 text-sm text-neutral-800 outline-none placeholder:text-neutral-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
             />
           </div>
@@ -397,7 +399,7 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
 }
 
 const inputClass =
-  'w-full rounded-md border border-neutral-200 bg-white px-2 py-1 text-sm text-neutral-800 outline-none placeholder:text-neutral-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500'
+  'w-full rounded-md border border-neutral-200 bg-surface px-2 py-1 text-sm text-neutral-800 outline-none placeholder:text-neutral-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500'
 
 function Field({
   icon,

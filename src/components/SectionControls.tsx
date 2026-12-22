@@ -1,6 +1,8 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { Lock, Pencil, Plus, Trash } from 'lucide-react'
-import { useTaskStore } from '../store/useTaskStore'
+import { activeProjectOf, useTaskStore } from '../store/useTaskStore'
+import { sectionLabel } from '../i18n/translations'
+import { useT } from '../i18n/useT'
 import type { Section } from '../types/task'
 
 /** Section header, task and section creation, shared by List (rows) and Board (columns). */
@@ -17,6 +19,9 @@ export function SectionHeader({
   leading?: ReactNode
   className?: string
 }) {
+  const t = useT()
+  // The locked intake section shows a translated name; custom names are shown as typed.
+  const label = sectionLabel(section, t)
   const renameSection = useTaskStore((s) => s.renameSection)
   const deleteSection = useTaskStore((s) => s.deleteSection)
   const [renaming, setRenaming] = useState(false)
@@ -29,7 +34,7 @@ export function SectionHeader({
         {renaming ? (
           <InlineInput
             initial={section.name}
-            ariaLabel="Section name"
+            ariaLabel={t('section.name')}
             className="text-sm font-semibold"
             onSubmit={(name) => {
               renameSection(section.id, name)
@@ -43,9 +48,9 @@ export function SectionHeader({
             onDoubleClick={() => !section.is_locked && setRenaming(true)}
           >
             {section.is_locked && (
-              <Lock className="size-3.5 shrink-0 text-neutral-400" aria-label="Locked section" />
+              <Lock className="size-3.5 shrink-0 text-neutral-400" aria-label={t('section.locked')} />
             )}
-            <span className="truncate">{section.name}</span>
+            <span className="truncate">{label}</span>
           </h2>
         )}
         {!renaming && <span className="ml-1 text-xs text-neutral-400">{count}</span>}
@@ -55,8 +60,8 @@ export function SectionHeader({
             <button
               type="button"
               onClick={() => setRenaming(true)}
-              aria-label={`Rename ${section.name}`}
-              title="Rename"
+              aria-label={t('section.renameNamed', { name: label })}
+              title={t('common.rename')}
               className="rounded p-1 text-neutral-500 hover:bg-neutral-200/60 hover:text-neutral-800"
             >
               <Pencil className="size-3.5" aria-hidden />
@@ -64,8 +69,8 @@ export function SectionHeader({
             <button
               type="button"
               onClick={() => setConfirmingDelete(true)}
-              aria-label={`Delete ${section.name}`}
-              title="Delete"
+              aria-label={t('section.deleteNamed', { name: label })}
+              title={t('common.delete')}
               className="rounded p-1 text-neutral-500 hover:bg-red-50 hover:text-red-600"
             >
               <Trash className="size-3.5" aria-hidden />
@@ -76,20 +81,20 @@ export function SectionHeader({
 
       {confirmingDelete && (
         <div className="flex flex-wrap items-center gap-2 border-b border-red-100 bg-red-50 px-3 py-2 text-xs text-red-900">
-          <span className="mr-auto">Delete this section? Its tasks move to another section.</span>
+          <span className="mr-auto">{t('section.confirmDelete')}</span>
           <button
             type="button"
             onClick={() => deleteSection(section.id)}
             className="rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700"
           >
-            Delete
+            {t('common.delete')}
           </button>
           <button
             type="button"
             onClick={() => setConfirmingDelete(false)}
             className="rounded px-2 py-0.5 text-red-900 hover:bg-red-100"
           >
-            Cancel
+            {t('common.cancel')}
           </button>
         </div>
       )}
@@ -98,7 +103,10 @@ export function SectionHeader({
 }
 
 export function AddTaskInline({ sectionId, variant }: { sectionId: string; variant: 'row' | 'card' }) {
+  const t = useT()
   const addTask = useTaskStore((s) => s.addTask)
+  // Inside a project view, new tasks join that project; in My Tasks they start private.
+  const project = useTaskStore((s) => activeProjectOf(s.activeView))
   const [adding, setAdding] = useState(false)
 
   if (!adding) {
@@ -113,7 +121,7 @@ export function AddTaskInline({ sectionId, variant }: { sectionId: string; varia
         }
       >
         <Plus className="size-4" aria-hidden />
-        Add task
+        {t('section.addTask')}
       </button>
     )
   }
@@ -121,11 +129,11 @@ export function AddTaskInline({ sectionId, variant }: { sectionId: string; varia
   const input = (
     <InlineInput
       initial=""
-      placeholder="Task name, then Enter"
-      ariaLabel="New task name"
+      placeholder={t('section.taskPlaceholder')}
+      ariaLabel={t('section.newTaskName')}
       className="text-sm"
       keepOpen
-      onSubmit={(title) => addTask(sectionId, title)}
+      onSubmit={(title) => addTask(sectionId, title, project ? { projects: [project] } : {})}
       onCancel={() => setAdding(false)}
     />
   )
@@ -137,11 +145,12 @@ export function AddTaskInline({ sectionId, variant }: { sectionId: string; varia
       {input}
     </div>
   ) : (
-    <div className="flex rounded-lg border border-neutral-200 bg-white p-2 shadow-sm">{input}</div>
+    <div className="flex rounded-lg border border-neutral-200 bg-surface p-2 shadow-sm">{input}</div>
   )
 }
 
 export function AddSectionButton({ variant }: { variant: 'list' | 'board' }) {
+  const t = useT()
   const addSection = useTaskStore((s) => s.addSection)
   const [adding, setAdding] = useState(false)
   const frame = variant === 'list' ? 'w-full' : 'w-72 shrink-0'
@@ -151,20 +160,20 @@ export function AddSectionButton({ variant }: { variant: 'list' | 'board' }) {
       <button
         type="button"
         onClick={() => setAdding(true)}
-        className={`${frame} flex items-center justify-center gap-2 rounded-lg border border-dashed border-neutral-300 py-2.5 text-sm text-neutral-500 hover:border-neutral-400 hover:bg-white hover:text-neutral-800`}
+        className={`${frame} flex items-center justify-center gap-2 rounded-lg border border-dashed border-neutral-300 py-2.5 text-sm text-neutral-500 hover:border-neutral-400 hover:bg-surface hover:text-neutral-800`}
       >
         <Plus className="size-4" aria-hidden />
-        Add section
+        {t('section.addSection')}
       </button>
     )
   }
 
   return (
-    <div className={`${frame} flex rounded-lg border border-neutral-200 bg-white px-3 py-2 shadow-sm`}>
+    <div className={`${frame} flex rounded-lg border border-neutral-200 bg-surface px-3 py-2 shadow-sm`}>
       <InlineInput
         initial=""
-        placeholder="Section name, then Enter"
-        ariaLabel="New section name"
+        placeholder={t('section.sectionPlaceholder')}
+        ariaLabel={t('section.newSectionName')}
         className="text-sm font-semibold"
         onSubmit={(name) => {
           addSection(name)
@@ -235,7 +244,7 @@ export function InlineInput({
       placeholder={placeholder}
       aria-label={ariaLabel}
       maxLength={200}
-      className={`min-w-0 flex-1 rounded border border-blue-500 bg-white px-1.5 py-0.5 outline-none ring-1 ring-blue-500 ${className}`}
+      className={`min-w-0 flex-1 rounded border border-blue-500 bg-surface px-1.5 py-0.5 outline-none ring-1 ring-blue-500 ${className}`}
     />
   )
 }

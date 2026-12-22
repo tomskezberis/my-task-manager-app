@@ -48,6 +48,8 @@ export type RuleCondition =
   /** Due between tomorrow and `days` days from today (inclusive). */
   | { type: 'due_within_days'; days: number }
   | { type: 'has_project'; project: string }
+  /** The only condition that matches completed tasks; all others match open tasks only. */
+  | { type: 'is_completed' }
 
 export type RuleAction =
   | { type: 'move_to_section'; section_id: string }
@@ -64,5 +66,19 @@ export interface Rule {
   action: RuleAction
   created_at: string
 }
+
+/**
+ * A project saved on its own, so it can exist before any task uses it.
+ * The full project list is these names plus every name found in tasks' `projects` arrays.
+ */
+export interface ProjectRow {
+  id: string
+  board_id: BoardId
+  name: string
+  created_at: string
+}
+
+/** What the main area shows: the whole personal workspace, or one project's tasks. */
+export type ActiveView = 'my_tasks' | { project: string }
 
 export type LoadStatus = 'idle' | 'loading' | 'ready' | 'error'

@@ -3,6 +3,7 @@ import type { DraggableAttributes, DraggableSyntheticListeners } from '@dnd-kit/
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import type { Task } from '../../types/task'
+import { useT } from '../../i18n/useT'
 import { useTaskDnd, type DragData } from './taskDnd'
 
 export interface SortableBindings {
@@ -22,11 +23,13 @@ export default function SortableTask({
   task: Task
   children: (bindings: SortableBindings) => ReactNode
 }) {
+  const t = useT()
   const { dragEnabled } = useTaskDnd()
   const { setNodeRef, transform, transition, attributes, listeners, isDragging } = useSortable({
     id: task.id,
     data: { type: 'task' } satisfies DragData,
     disabled: !dragEnabled,
+    attributes: { roleDescription: t('dnd.sortable') },
   })
 
   return children({

@@ -2,10 +2,15 @@ import { create } from 'zustand'
 import { addDays, format } from 'date-fns'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { requireSupabase } from '../lib/supabase'
+import { applyTheme, readThemePreference, writeThemePreference, type ThemePreference } from '../lib/theme'
+import { applyLanguage, readLanguage, writeLanguage } from '../i18n/language'
+import type { Language, TranslationKey } from '../i18n/translations'
 import { evaluateRules } from '../utils/ruleEngine'
 import type {
   BoardId,
+  ActiveView,
   LoadStatus,
+  ProjectRow,
   Rule,
   RuleAction,
   RuleCondition,
@@ -188,17 +193,22 @@ function buildSeed(boardId: BoardId, currentUser: string | null) {
 }
 
 async function fetchBoard(db: SupabaseClient, boardId: BoardId) {
-  const [s, t, r] = await Promise.all([
+  const [s, t, r, p] = await Promise.all([
     db.from('sections').select('*').eq('board_id', boardId).order('position'),
     db.from('tasks').select('*').eq('board_id', boardId).order('position'),
     db.from('rules').select('*').eq('board_id', boardId).order('position'),
+    db.from('projects').select('*').eq('board_id', boardId).order('created_at'),
   ])
   const error = s.error ?? t.error ?? r.error
   if (error) throw new Error(error.message)
+  // The projects table was added later. If it hasn't been created yet, keep the board usable:
+  // projects still come from task tags, only empty projects can't be saved.
+  if (p.error) console.warn('[load] projects table unavailable:', p.error.message)
   return {
     sections: (s.data ?? []) as Section[],
     tasks: ((t.data ?? []) as Task[]).map(normalizeTask),
     rules: (r.data ?? []) as Rule[],
+    projectRows: p.error ? [] : ((p.data ?? []) as ProjectRow[]),
   }
 }
 
@@ -236,6 +246,20 @@ const pick = <T,>(items: T[]): T => items[Math.floor(Math.random() * items.lengt
 // Store
 // ---------------------------------------------------------------------------
 
+/** What the failed write was doing (a translation key) and the server's message. */
+export type SyncAction = Extract<TranslationKey, `sync.${string}`>
+export interface SyncError {
+  action: SyncAction
+  message: string
+}
+
+export interface RuleRunResult {
+  /** Tasks moved to another section. */
+  moved: number
+  /** Tasks marked complete. */
+  completed: number
+}
+
 export interface NewRule {
   name: string
   condition: RuleCondition
@@ -255,8 +279,17 @@ export interface TaskStore {
   /** Load error (the board could not be fetched or seeded). */
   error: string | null
   /** Last failed write; the store reloads from Supabase after one. */
-  syncError: string | null
+  syncError: SyncError | null
+  /** Interface language, saved per device. */
+  language: Language
   currentUser: string | null
+  /** Saved projects (including empty ones). Use `allProjectNames` for the full list. */
+  projectRows: ProjectRow[]
+  /** My Tasks (everything) or a single project's tasks. */
+  activeView: ActiveView
+  sidebarOpen: boolean
+  /** Light, dark, or follow the device. Saved per device in localStorage. */
+  theme: ThemePreference
   /** Task shown in the Task Drawer. */
   openTaskId: string | null
   /** View settings, shared by List and Board views (local only, not synced). */
@@ -285,6 +318,17 @@ export interface TaskStore {
   /** Opens the Task Drawer and clears the unread dot. */
   openTask: (id: string) => void
   closeTask: () => void
+  setActiveView: (view: ActiveView) => void
+  setSidebarOpen: (open: boolean) => void
+  setTheme: (theme: ThemePreference) => void
+  setLanguage: (language: Language) => void
+  /**
+   * Creates a project (or reuses one whose name differs only by case), opens it,
+   * and returns its name. Returns null for an empty name.
+   */
+  createProject: (name: string) => string | null
+  /** Removes the project and its tag from every task. The tasks themselves are kept. */
+  deleteProject: (name: string) => void
   setViewMode: (mode: ViewMode) => void
   setShowCompleted: (show: boolean) => void
   setSortBy: (sortBy: SortBy) => void
@@ -294,15 +338,15 @@ export interface TaskStore {
   addRule: (rule: NewRule) => string
   updateRule: (id: string, patch: Partial<NewRule>) => void
   deleteRule: (id: string) => void
-  /** Applies automation rules to all tasks, or only to `taskIds`. */
-  runRules: (taskIds?: string[]) => void
+  /** Applies automation rules to all tasks, or only to `taskIds`, and reports what changed. */
+  runRules: (taskIds?: string[]) => RuleRunResult
 }
 
 let initPromise: Promise<void> | null = null
 
 export const useTaskStore = create<TaskStore>()((set, get) => {
   /** Queues a Supabase write. On failure, records the error and reloads server state. */
-  const sync = (label: string, op: (db: SupabaseClient) => DbResult) => {
+  const sync = (label: SyncAction, op: (db: SupabaseClient) => DbResult) => {
     syncQueue = syncQueue.then(async () => {
       try {
         const { error } = await op(requireSupabase())
@@ -310,7 +354,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
         console.error(`[sync] ${label} failed:`, message)
-        set({ syncError: `${label} failed: ${message}` })
+        set({ syncError: { action: label, message } })
         await reload()
       }
     })
@@ -321,7 +365,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     set({ ...data, status: 'ready', error: null })
   }
 
-  const upsertTasks = (label: string, rows: Task[]) => {
+  const upsertTasks = (label: SyncAction, rows: Task[]) => {
     if (rows.length > 0) sync(label, (db) => db.from('tasks').upsert(rows))
   }
 
@@ -336,6 +380,11 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     error: null,
     syncError: null,
     currentUser: readCurrentUser(),
+    projectRows: [],
+    activeView: 'my_tasks',
+    sidebarOpen: typeof window === 'undefined' || window.matchMedia('(min-width: 768px)').matches,
+    theme: readThemePreference(),
+    language: readLanguage(),
     openTaskId: null,
     viewMode: 'list',
     showCompleted: false,
@@ -369,7 +418,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
               created_at: nowIso(),
             }
             set((st) => ({ sections: [intake, ...st.sections] }))
-            sync('Restore Recently assigned', (db) => db.from('sections').upsert(intake))
+            sync('sync.restoreIntake', (db) => db.from('sections').upsert(intake))
           }
 
           get().runRules()
@@ -385,7 +434,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       try {
         await reload()
       } catch (e) {
-        set({ syncError: e instanceof Error ? e.message : String(e) })
+        set({ syncError: { action: 'sync.reload', message: e instanceof Error ? e.message : String(e) } })
       }
     },
 
@@ -410,7 +459,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         created_at: nowIso(),
       }
       set((s) => ({ sections: [...s.sections, section] }))
-      sync('Add section', (db) => db.from('sections').insert(section))
+      sync('sync.addSection', (db) => db.from('sections').insert(section))
       return section.id
     },
 
@@ -419,7 +468,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       const clean = name.trim()
       if (!section || section.is_locked || !clean || clean === section.name) return
       set((s) => ({ sections: s.sections.map((x) => (x.id === id ? { ...x, name: clean } : x)) }))
-      sync('Rename section', (db) => db.from('sections').update({ name: clean }).eq('id', id))
+      sync('sync.renameSection', (db) => db.from('sections').update({ name: clean }).eq('id', id))
     },
 
     deleteSection: (id) => {
@@ -445,8 +494,8 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         sections: s.sections.filter((x) => x.id !== id),
         tasks: s.tasks.map((t) => movedById.get(t.id) ?? t),
       }))
-      upsertTasks('Move tasks out of deleted section', moved)
-      sync('Delete section', (db) => db.from('sections').delete().eq('id', id))
+      upsertTasks('sync.moveOutOfDeleted', moved)
+      sync('sync.deleteSection', (db) => db.from('sections').delete().eq('id', id))
     },
 
     reorderSections: (orderedIds) => {
@@ -462,7 +511,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       const changed = result.filter((s) => byId.get(s.id)!.position !== s.position)
       if (changed.length === 0) return
       set({ sections: result })
-      sync('Reorder sections', (db) => db.from('sections').upsert(changed))
+      sync('sync.reorderSections', (db) => db.from('sections').upsert(changed))
     },
 
     toggleSectionCollapsed: (id) => {
@@ -470,7 +519,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       if (!section) return
       const is_collapsed = !section.is_collapsed
       set((s) => ({ sections: s.sections.map((x) => (x.id === id ? { ...x, is_collapsed } : x)) }))
-      sync('Collapse section', (db) => db.from('sections').update({ is_collapsed }).eq('id', id))
+      sync('sync.collapseSection', (db) => db.from('sections').update({ is_collapsed }).eq('id', id))
     },
 
     // -- Tasks ---------------------------------------------------------------
@@ -497,7 +546,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         ...fields,
       }
       set((s) => ({ tasks: [...s.tasks, task] }))
-      sync('Add task', (db) => db.from('tasks').insert(task))
+      sync('sync.addTask', (db) => db.from('tasks').insert(task))
       get().runRules([task.id])
       return task.id
     },
@@ -512,7 +561,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       // A finished task needs no attention, so it shouldn't keep the unread dot or the "new" badge.
       if (full.is_completed && task.is_unread) full.is_unread = false
       set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, ...full } : t)) }))
-      sync('Update task', (db) => db.from('tasks').update(full).eq('id', id))
+      sync('sync.updateTask', (db) => db.from('tasks').update(full).eq('id', id))
       get().runRules([id])
     },
 
@@ -527,7 +576,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         tasks: s.tasks.filter((t) => t.id !== id),
         openTaskId: s.openTaskId === id ? null : s.openTaskId,
       }))
-      sync('Delete task', (db) => db.from('tasks').delete().eq('id', id))
+      sync('sync.deleteTask', (db) => db.from('tasks').delete().eq('id', id))
     },
 
     moveTask: (id, toSectionId, toIndex) => {
@@ -563,7 +612,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
 
       const changedById = new Map(changed.map((t) => [t.id, t]))
       set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
-      upsertTasks('Move task', changed)
+      upsertTasks('sync.moveTask', changed)
     },
 
     openTask: (id) => {
@@ -572,6 +621,57 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     },
 
     closeTask: () => set({ openTaskId: null }),
+    setActiveView: (activeView) => set({ activeView }),
+    setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+    setLanguage: (language) => {
+      writeLanguage(language)
+      applyLanguage(language)
+      set({ language })
+    },
+    setTheme: (theme) => {
+      writeThemePreference(theme)
+      applyTheme(theme)
+      set({ theme })
+    },
+
+    createProject: (raw) => {
+      const name = raw.trim().replace(/\s+/g, ' ')
+      if (!name) return null
+      const { boardId, tasks, projectRows } = get()
+      const existing = allProjectNames(tasks, projectRows).find(
+        (p) => p.toLowerCase() === name.toLowerCase(),
+      )
+      if (existing) {
+        set({ activeView: { project: existing } })
+        return existing
+      }
+      const row: ProjectRow = { id: newId(), board_id: boardId, name, created_at: nowIso() }
+      set((s) => ({ projectRows: [...s.projectRows, row], activeView: { project: name } }))
+      sync('sync.createProject', (db) =>
+        db.from('projects').upsert(row, { onConflict: 'board_id,name', ignoreDuplicates: true }),
+      )
+      return name
+    },
+
+    deleteProject: (name) => {
+      const { boardId, tasks, activeView } = get()
+      const updated_at = nowIso()
+      const untagged = tasks
+        .filter((t) => t.projects.includes(name))
+        .map((t) => ({ ...t, projects: t.projects.filter((p) => p !== name), updated_at }))
+      const byId = new Map(untagged.map((t) => [t.id, t]))
+      set((s) => ({
+        tasks: s.tasks.map((t) => byId.get(t.id) ?? t),
+        projectRows: s.projectRows.filter((r) => r.name !== name),
+        activeView:
+          typeof activeView === 'object' && activeView.project === name ? 'my_tasks' : activeView,
+      }))
+      upsertTasks('sync.untagProject', untagged)
+      sync('sync.deleteProject', (db) =>
+        db.from('projects').delete().eq('board_id', boardId).eq('name', name),
+      )
+    },
+
     setViewMode: (viewMode) => set({ viewMode }),
     setShowCompleted: (showCompleted) => set({ showCompleted }),
     setSortBy: (sortBy) => set({ sortBy }),
@@ -604,7 +704,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         updated_at: created_at,
       }
       set((s) => ({ tasks: [...s.tasks, task] }))
-      sync('Add assigned task', (db) => db.from('tasks').insert(task))
+      sync('sync.addAssigned', (db) => db.from('tasks').insert(task))
       return task.id
     },
 
@@ -622,7 +722,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         created_at: nowIso(),
       }
       set((s) => ({ rules: [...s.rules, rule] }))
-      sync('Add rule', (db) => db.from('rules').insert(rule))
+      sync('sync.addRule', (db) => db.from('rules').insert(rule))
       get().runRules()
       return rule.id
     },
@@ -630,14 +730,14 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     updateRule: (id, patch) => {
       if (!get().rules.some((r) => r.id === id)) return
       set((s) => ({ rules: s.rules.map((r) => (r.id === id ? { ...r, ...patch } : r)) }))
-      sync('Update rule', (db) => db.from('rules').update(patch).eq('id', id))
+      sync('sync.updateRule', (db) => db.from('rules').update(patch).eq('id', id))
       get().runRules()
     },
 
     deleteRule: (id) => {
       if (!get().rules.some((r) => r.id === id)) return
       set((s) => ({ rules: s.rules.filter((r) => r.id !== id) }))
-      sync('Delete rule', (db) => db.from('rules').delete().eq('id', id))
+      sync('sync.deleteRule', (db) => db.from('rules').delete().eq('id', id))
     },
 
     runRules: (taskIds) => {
@@ -649,7 +749,11 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         new Date(),
         taskIds ? new Set(taskIds) : undefined,
       )
-      if (effects.length === 0) return
+      const result: RuleRunResult = {
+        moved: effects.filter((e) => e.patch.section_id !== undefined).length,
+        completed: effects.filter((e) => e.patch.is_completed === true).length,
+      }
+      if (effects.length === 0) return result
 
       // Tasks moved by a rule go to the end of their new section.
       const nextPosition = new Map<string, number>()
@@ -670,7 +774,8 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
 
       const changedById = new Map(changed.map((t) => [t.id, t]))
       set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
-      upsertTasks('Apply automation rules', changed)
+      upsertTasks('sync.applyRules', changed)
+      return result
     },
   }
 })
@@ -689,9 +794,15 @@ export const tasksInSection = (tasks: Task[], sectionId: string) =>
 export function visibleTasksInSection(
   tasks: Task[],
   sectionId: string,
-  { showCompleted, sortBy }: { showCompleted: boolean; sortBy: SortBy },
+  {
+    showCompleted,
+    sortBy,
+    project = null,
+  }: { showCompleted: boolean; sortBy: SortBy; project?: string | null },
 ): Task[] {
-  const list = tasksInSection(tasks, sectionId).filter((t) => showCompleted || !t.is_completed)
+  const list = tasksInSection(tasks, sectionId).filter(
+    (t) => (showCompleted || !t.is_completed) && (!project || t.projects.includes(project)),
+  )
   if (sortBy === 'title') return list.sort((a, b) => a.title.localeCompare(b.title))
   if (sortBy === 'dueDate') {
     // Tasks without a due date go last; ties keep manual order (sort is stable).
@@ -703,6 +814,17 @@ export function visibleTasksInSection(
     })
   }
   return list
+}
+
+/** The project shown in the main area, or null for My Tasks. */
+export const activeProjectOf = (view: ActiveView): string | null =>
+  view === 'my_tasks' ? null : view.project
+
+/** Every project on the board: saved projects plus names used on tasks, sorted by name. */
+export function allProjectNames(tasks: Task[], projectRows: ProjectRow[]): string[] {
+  const names = new Set(projectRows.map((r) => r.name))
+  for (const t of tasks) for (const p of t.projects) names.add(p)
+  return [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
 }
 
 export const selectUnreadCount = (s: TaskStore) => s.tasks.filter((t) => t.is_unread).length

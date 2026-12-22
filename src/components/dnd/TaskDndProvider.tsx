@@ -13,11 +13,14 @@ import {
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type Announcements,
   type Over,
 } from '@dnd-kit/core'
 import { arrayMove, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
-import { tasksInSection, useTaskStore, visibleTasksInSection } from '../../store/useTaskStore'
+import { activeProjectOf, tasksInSection, useTaskStore, visibleTasksInSection } from '../../store/useTaskStore'
 import type { Task } from '../../types/task'
+import { sectionLabel } from '../../i18n/translations'
+import { useT } from '../../i18n/useT'
 import { TaskDndContext, type DragData } from './taskDnd'
 
 type Columns = Record<string, string[]>
@@ -44,20 +47,25 @@ export default function TaskDndProvider({
   children: ReactNode
   renderOverlay: (task: Task) => ReactNode
 }) {
+  const t = useT()
   const sections = useTaskStore((s) => s.sections)
   const tasks = useTaskStore((s) => s.tasks)
   const showCompleted = useTaskStore((s) => s.showCompleted)
   const sortBy = useTaskStore((s) => s.sortBy)
+  // In a project view only that project's tasks are shown; sections stay the same.
+  const project = useTaskStore((s) => activeProjectOf(s.activeView))
   const moveTask = useTaskStore((s) => s.moveTask)
   const dragEnabled = sortBy === 'manual'
 
   const baseColumns = useMemo(() => {
     const cols: Columns = {}
     for (const s of sections) {
-      cols[s.id] = visibleTasksInSection(tasks, s.id, { showCompleted, sortBy }).map((t) => t.id)
+      cols[s.id] = visibleTasksInSection(tasks, s.id, { showCompleted, sortBy, project }).map(
+        (t) => t.id,
+      )
     }
     return cols
-  }, [sections, tasks, showCompleted, sortBy])
+  }, [sections, tasks, showCompleted, sortBy, project])
 
   const [dragColumns, setDragColumns] = useState<Columns | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -168,7 +176,7 @@ export default function TaskDndProvider({
       if (from >= 0 && to >= 0) ids = arrayMove(ids, from, to)
     }
 
-    // The list on screen may hide completed tasks. Translate the visible drop position into an
+    // The list on screen may hide completed tasks or other projects' tasks. Translate the visible drop position into an
     // index in the section's full order by anchoring on the visible neighbour.
     const pos = ids.indexOf(id)
     const next = ids[pos + 1]
@@ -182,10 +190,29 @@ export default function TaskDndProvider({
 
   const activeTask = activeId ? taskById.get(activeId) : undefined
 
+  // Screen reader announcements in the interface language (dnd-kit's defaults are English).
+  const titleOf = (id: string | number) => taskById.get(String(id))?.title ?? ''
+  const targetOf = (over: Over) => {
+    const data = dataOf(over)
+    if (data?.type === 'section') {
+      const section = sections.find((s) => s.id === data.sectionId)
+      return section ? sectionLabel(section, t) : ''
+    }
+    return titleOf(over.id)
+  }
+  const announcements: Announcements = {
+    onDragStart: ({ active }) => t('dnd.start', { title: titleOf(active.id) }),
+    onDragOver: ({ active, over }) =>
+      over ? t('dnd.over', { title: titleOf(active.id), target: targetOf(over) }) : undefined,
+    onDragEnd: ({ active }) => t('dnd.end', { title: titleOf(active.id) }),
+    onDragCancel: ({ active }) => t('dnd.cancel', { title: titleOf(active.id) }),
+  }
+
   return (
     <TaskDndContext.Provider value={{ columns, dragEnabled, activeId, overSectionId }}>
       <DndContext
         sensors={sensors}
+        accessibility={{ announcements, screenReaderInstructions: { draggable: t('dnd.instructions') } }}
         collisionDetection={collisionDetection}
         onDragStart={onDragStart}
         onDragOver={onDragOver}

@@ -2,6 +2,8 @@ import { useMemo } from 'react'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { sortSections, useTaskStore } from '../store/useTaskStore'
+import { sectionLabel } from '../i18n/translations'
+import { useT } from '../i18n/useT'
 import type { Section } from '../types/task'
 import SortableTask from './dnd/SortableTask'
 import TaskDndProvider from './dnd/TaskDndProvider'
@@ -33,6 +35,8 @@ function ListSections() {
 }
 
 function ListSection({ section }: { section: Section }) {
+  const t = useT()
+  const label = sectionLabel(section, t)
   const { columns, activeId, overSectionId } = useTaskDnd()
   const openTaskId = useTaskStore((s) => s.openTaskId)
   const toggleSectionCollapsed = useTaskStore((s) => s.toggleSectionCollapsed)
@@ -47,7 +51,7 @@ function ListSection({ section }: { section: Section }) {
   return (
     <section
       ref={setNodeRef}
-      className={`overflow-hidden rounded-lg border bg-white shadow-sm transition-colors ${
+      className={`overflow-hidden rounded-lg border bg-surface shadow-sm transition-colors ${
         isDropTarget ? 'border-blue-300 ring-1 ring-blue-300' : 'border-neutral-200'
       }`}
     >
@@ -60,7 +64,7 @@ function ListSection({ section }: { section: Section }) {
             type="button"
             onClick={() => toggleSectionCollapsed(section.id)}
             aria-expanded={!collapsed}
-            aria-label={collapsed ? `Expand ${section.name}` : `Collapse ${section.name}`}
+            aria-label={t(collapsed ? 'section.expand' : 'section.collapse', { name: label })}
             className="rounded p-1 text-neutral-500 hover:bg-neutral-200/60"
           >
             <Chevron className="size-4" aria-hidden />
@@ -79,7 +83,7 @@ function ListSection({ section }: { section: Section }) {
           </SortableContext>
           {tasks.length === 0 && (
             <p className="px-4 py-3 text-sm text-neutral-400">
-              {section.is_locked ? 'Tasks assigned to you will show up here.' : 'No tasks yet.'}
+              {t(section.is_locked ? 'section.intakeEmpty' : 'section.noTasks')}
             </p>
           )}
           <AddTaskInline sectionId={section.id} variant="row" />

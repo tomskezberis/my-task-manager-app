@@ -43,6 +43,16 @@ create table if not exists public.rules (
   created_at timestamptz not null default now()
 );
 
+-- Projects saved on their own, so a project can exist before any task uses it.
+-- Tasks still link to projects by name through tasks.projects.
+create table if not exists public.projects (
+  id         text primary key default gen_random_uuid()::text,
+  board_id   text not null,
+  name       text not null,
+  created_at timestamptz not null default now(),
+  unique (board_id, name)
+);
+
 create index if not exists sections_board_idx on public.sections (board_id, position);
 create index if not exists tasks_board_idx    on public.tasks (board_id, section_id, position);
 create index if not exists rules_board_idx    on public.rules (board_id, position);
@@ -51,16 +61,19 @@ create index if not exists rules_board_idx    on public.rules (board_id, positio
 -- Anyone who has the app URL and a board slug can see and change that board.
 -- Newer Supabase projects don't grant table access to `anon` automatically,
 -- so grant it explicitly (RLS policies below still apply on top of this).
-grant select, insert, update, delete on public.sections, public.tasks, public.rules to anon;
+grant select, insert, update, delete on public.sections, public.tasks, public.rules, public.projects to anon;
 
 alter table public.sections enable row level security;
 alter table public.tasks    enable row level security;
 alter table public.rules    enable row level security;
+alter table public.projects enable row level security;
 
 drop policy if exists "anon full access" on public.sections;
 drop policy if exists "anon full access" on public.tasks;
 drop policy if exists "anon full access" on public.rules;
+drop policy if exists "anon full access" on public.projects;
 
 create policy "anon full access" on public.sections for all to anon using (true) with check (true);
 create policy "anon full access" on public.tasks    for all to anon using (true) with check (true);
 create policy "anon full access" on public.rules    for all to anon using (true) with check (true);
+create policy "anon full access" on public.projects for all to anon using (true) with check (true);
