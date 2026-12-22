@@ -13,6 +13,7 @@
 - No authentication or login screens.
 - Identify the workspace via URL query param `?board=<slug>` (defaulting to `default-team`).
 - Persist `sections`, `tasks`, and `rules` in Supabase keyed by `board_id`.
+- Every Supabase request sends the slug as an `x-board-id` header; row policies only allow that board's rows (`supabase/board-access`). Live sync is a content-free Broadcast signal per board, then a re-read.
 - Optimistically update Zustand immediately, then sync to Supabase.
 - Store only an optional local display name ("Who are you?") in `localStorage` for tracking assigned tasks.
 

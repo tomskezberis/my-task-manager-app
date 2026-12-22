@@ -1,59 +1,53 @@
-import type { RealtimePostgresChangesPayload, SupabaseClient } from '@supabase/supabase-js'
+import type { SupabaseClient } from '@supabase/supabase-js'
 
-export type RealtimeTable = 'sections' | 'tasks' | 'rules' | 'projects'
 export type RealtimeStatus = 'connecting' | 'connected' | 'disconnected'
 
-const TABLES: RealtimeTable[] = ['sections', 'tasks', 'rules', 'projects']
+/** Must match the topic and event sent by `signal_board_change()` in supabase/board-access. */
+const topicFor = (boardId: string) => `board-changes:${boardId}`
+const CHANGED_EVENT = 'changed'
 
-/** One row change from Postgres, reduced to what the store needs. */
-export type RemoteChange =
-  | { table: RealtimeTable; type: 'upsert'; row: Record<string, unknown> }
-  | { table: RealtimeTable; type: 'delete'; id: string }
+/** Resolves once the previous channel has closed. */
+let previousClosed: Promise<unknown> = Promise.resolve()
 
 /**
- * Subscribes to row changes on one board. Returns a function that removes the channel.
+ * Listens for "something changed" signals on one board. Returns a function that stops listening.
  *
- * Inserts and updates are filtered by `board_id` on the server. Deletes can't be: Postgres only
- * sends the old row's primary key (unless REPLICA IDENTITY FULL is set), and Realtime does not
- * filter DELETE events. So deletes arrive for every board and the store matches them by id.
+ * A database trigger sends the signal. It carries no task content, only the fact that the board
+ * changed, so the caller re-reads the board. Row changes are not streamed because Realtime can't
+ * see the board header that the row policies check, and it sends deletes to everyone.
  */
 export function subscribeToBoard(
   db: SupabaseClient,
   boardId: string,
-  onChange: (change: RemoteChange) => void,
+  onChanged: () => void,
   onStatus: (status: RealtimeStatus) => void,
 ): () => void {
-  // A unique topic per subscription, so a quick unsubscribe/resubscribe (React StrictMode,
-  // reconnects) never reuses a channel that is still closing.
-  const channel = db.channel(`board:${boardId}:${Math.random().toString(36).slice(2, 8)}`)
-
-  for (const table of TABLES) {
-    const handle = (payload: RealtimePostgresChangesPayload<Record<string, unknown>>) => {
-      if (payload.eventType === 'DELETE') {
-        const id = payload.old?.id
-        if (typeof id === 'string') onChange({ table, type: 'delete', id })
-        return
-      }
-      const row = payload.new
-      if (row && row.board_id === boardId) onChange({ table, type: 'upsert', row })
-    }
-    const filter = `board_id=eq.${boardId}`
-    channel
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table, filter }, handle)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table, filter }, handle)
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table }, handle)
-  }
+  let stopped = false
+  let stop = () => {}
 
   onStatus('connecting')
-  channel.subscribe((status, err) => {
-    if (status === 'SUBSCRIBED') onStatus('connected')
-    else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-      if (err) console.warn('[realtime]', status, err.message)
-      onStatus('disconnected')
+  // Every subscription to a board shares one topic, and supabase-js hands back the old channel
+  // while it is still closing. Wait for it, so a quick stop/start (React StrictMode, reconnects)
+  // gets a fresh channel.
+  void previousClosed.then(() => {
+    if (stopped) return
+    const channel = db
+      .channel(topicFor(boardId))
+      .on('broadcast', { event: CHANGED_EVENT }, onChanged)
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') onStatus('connected')
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          if (err) console.warn('[realtime]', status, err.message)
+          onStatus('disconnected')
+        }
+      })
+    stop = () => {
+      previousClosed = db.removeChannel(channel).catch(() => {})
     }
   })
 
   return () => {
-    void db.removeChannel(channel)
+    stopped = true
+    stop()
   }
 }

@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 import { addDays, format } from 'date-fns'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { subscribeToBoard, type RealtimeStatus, type RemoteChange } from '../lib/realtime'
+import { getBoardIdFromUrl } from '../lib/board'
+import { subscribeToBoard, type RealtimeStatus } from '../lib/realtime'
 import { requireSupabase } from '../lib/supabase'
 import { applyTheme, readThemePreference, writeThemePreference, type ThemePreference } from '../lib/theme'
 import { applyLanguage, readLanguage, writeLanguage } from '../i18n/language'
@@ -21,22 +22,10 @@ import type {
 } from '../types/task'
 
 // ---------------------------------------------------------------------------
-// Board id (from ?board=<slug>) and local display name
+// Local display name
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_BOARD_ID = 'default-team'
 const CURRENT_USER_KEY = 'my-tasks:currentUser'
-
-export function getBoardIdFromUrl(search: string = window.location.search): BoardId {
-  const raw = new URLSearchParams(search).get('board') ?? ''
-  const slug = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64)
-  return slug || DEFAULT_BOARD_ID
-}
 
 function readCurrentUser(): string | null {
   try {
@@ -86,25 +75,27 @@ type DbResult = PromiseLike<{ error: { message: string } | null }>
 let syncQueue: Promise<void> = Promise.resolve()
 /** Writes queued or running. Live updates are held while this is above zero. */
 let pendingWrites = 0
+/** Writes started since the page loaded, to notice one that came and went during a refresh. */
+let writesStarted = 0
 
 // ---------------------------------------------------------------------------
 // Live updates (Supabase Realtime)
 //
-// Every write this tab makes comes back as a Realtime event a moment later, and so do
-// teammates' writes. Applying our own echoes while newer local edits are still being saved
-// would briefly show stale values, and applying anything mid-drag would move the list under
-// the pointer. So incoming changes are held while this tab is saving, dragging or refreshing
-// (plus a short grace period for late echoes), then applied together in server order. The
-// final state equals the server's, and merges that change nothing are skipped.
+// The database signals every change to the board, without saying what changed, and this tab then
+// re-reads the board. That includes this tab's own writes. Refreshing while newer local edits are
+// still being saved would briefly show stale values, and refreshing mid-drag would move the list
+// under the pointer. So a refresh waits while this tab is saving, dragging or already refreshing
+// (plus a short grace period, so the signals from a burst of our own writes cause one refresh).
+// Rows that didn't change keep their identity, so an echo of our own write re-renders nothing.
 // Remote changes never run the rules: the tab that made the change already did.
 // ---------------------------------------------------------------------------
 
 const ECHO_GRACE_MS = 1200
+const REFRESH_RETRY_MS = 5000
 let dragging = false
 let refreshing = false
 let refreshWanted = false
 let graceUntil = 0
-let heldChanges: RemoteChange[] = []
 let flushTimer: ReturnType<typeof setTimeout> | undefined
 /** Identifies the live subscription, so status callbacks from a closed one are ignored. */
 let liveToken: object | null = null
@@ -128,18 +119,14 @@ function sameRow(a: object, b: object): boolean {
   return true
 }
 
-/** Upserts or removes one row by id. Returns the same array when nothing changes. */
-function mergeRow<T extends { id: string }>(rows: T[], change: RemoteChange, toRow: (r: Record<string, unknown>) => T): T[] {
-  if (change.type === 'delete') {
-    return rows.some((r) => r.id === change.id) ? rows.filter((r) => r.id !== change.id) : rows
-  }
-  const row = toRow(change.row)
-  const index = rows.findIndex((r) => r.id === row.id)
-  if (index < 0) return [...rows, row]
-  if (sameRow(rows[index], row)) return rows
-  const next = rows.slice()
-  next[index] = row
-  return next
+/** `next`, but reusing the current row objects (or the whole array) where nothing changed. */
+function reuseRows<T extends { id: string }>(current: T[], next: T[]): T[] {
+  const byId = new Map(current.map((r) => [r.id, r]))
+  const rows = next.map((row) => {
+    const existing = byId.get(row.id)
+    return existing && sameRow(existing, row) ? existing : row
+  })
+  return rows.length === current.length && rows.every((r, i) => r === current[i]) ? current : rows
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +403,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
   /** Queues a Supabase write. On failure, records the error and reloads server state. */
   const sync = (label: SyncAction, op: (db: SupabaseClient) => DbResult) => {
     pendingWrites++
+    writesStarted++
     clearTimeout(flushTimer)
     flushTimer = undefined
     syncQueue = syncQueue.then(async () => {
@@ -450,42 +438,15 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
   const flush = () => {
     flushTimer = undefined
     if (isHolding()) return scheduleFlush()
-    if (refreshWanted) return void silentRefresh()
-    if (heldChanges.length === 0) return
-    const changes = heldChanges
-    heldChanges = []
-    applyChanges(changes)
+    if (refreshWanted) void silentRefresh()
   }
 
-  const applyChanges = (changes: RemoteChange[]) => {
-    set((s) => {
-      let { sections, tasks, rules, projectRows } = s
-      for (const change of changes) {
-        if (change.table === 'sections') sections = mergeRow(sections, change, (r) => r as unknown as Section)
-        else if (change.table === 'tasks') tasks = mergeRow(tasks, change, (r) => normalizeTask(r as unknown as Task))
-        else if (change.table === 'rules') rules = mergeRow(rules, change, (r) => r as unknown as Rule)
-        else projectRows = mergeRow(projectRows, change, (r) => r as unknown as ProjectRow)
-      }
-      if (sections === s.sections && tasks === s.tasks && rules === s.rules && projectRows === s.projectRows) {
-        return s
-      }
-      // Only board data changes. View, sort, filters, theme and language are left alone;
-      // the task drawer closes only if its task was deleted.
-      const openTaskId = s.openTaskId && tasks.some((t) => t.id === s.openTaskId) ? s.openTaskId : null
-      return { sections, tasks, rules, projectRows, openTaskId }
-    })
+  const receiveSignal = () => {
+    refreshWanted = true
+    scheduleFlush()
   }
 
-  const receive = (change: RemoteChange) => {
-    if (isHolding() || heldChanges.length > 0) {
-      heldChanges.push(change)
-      if (!flushTimer) scheduleFlush()
-    } else {
-      applyChanges([change])
-    }
-  }
-
-  /** Re-reads the board without a loading state, e.g. after reconnecting. Waits for local saves and drags. */
+  /** Re-reads the board without a loading state, after a signal or a reconnect. Waits for local saves and drags. */
   const silentRefresh = async () => {
     if (pendingWrites > 0 || dragging || refreshing) {
       refreshWanted = true
@@ -493,22 +454,33 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     }
     refreshWanted = false
     refreshing = true
+    const writesBefore = writesStarted
     try {
       const data = await fetchBoard(requireSupabase(), get().boardId)
-      if (pendingWrites > 0 || dragging) {
+      if (writesStarted !== writesBefore || dragging) {
         // A local edit started meanwhile, so this snapshot may predate it. Try again after.
         refreshWanted = true
       } else {
+        // View, sort, filters, theme and language are left alone; the task drawer closes only
+        // if its task was deleted.
         set((s) => ({
-          ...data,
+          sections: reuseRows(s.sections, data.sections),
+          tasks: reuseRows(s.tasks, data.tasks),
+          rules: reuseRows(s.rules, data.rules),
+          projectRows: reuseRows(s.projectRows, data.projectRows),
           openTaskId: s.openTaskId && data.tasks.some((t) => t.id === s.openTaskId) ? s.openTaskId : null,
         }))
       }
     } catch (e) {
       console.warn('[realtime] refresh failed:', e instanceof Error ? e.message : e)
+      // The signal won't be repeated, so try again shortly (unless live updates were stopped).
+      if (liveToken) {
+        refreshWanted = true
+        graceUntil = Date.now() + REFRESH_RETRY_MS
+      }
     } finally {
       refreshing = false
-      // Changes held during the fetch are applied on top of the snapshot (they are idempotent).
+      // Runs another refresh if one was asked for meanwhile.
       scheduleFlush()
     }
   }
@@ -938,7 +910,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       get().stopRealtime()
       const token = {}
       liveToken = token
-      stopChannel = subscribeToBoard(requireSupabase(), get().boardId, receive, (status) => {
+      stopChannel = subscribeToBoard(requireSupabase(), get().boardId, receiveSignal, (status) => {
         if (liveToken !== token) return
         set({ realtimeStatus: status })
         // Changes made while (re)connecting weren't delivered: catch up once subscribed.

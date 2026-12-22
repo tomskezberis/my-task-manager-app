@@ -1,5 +1,7 @@
 -- My Tasks: tables for the no-login shared-board app.
--- Run this once in the Supabase SQL editor.
+-- Run this once in the Supabase SQL editor, then run the numbered scripts in
+-- supabase/board-access: they add live sync and the policies that open the tables to the app.
+-- Until then, a new project's tables refuse every request from the app.
 --
 -- Ids are text so seed rows can use deterministic ids (`<board>:section:do-today`),
 -- which makes seeding a new board safe when two people open it at the same time.
@@ -57,40 +59,11 @@ create index if not exists sections_board_idx on public.sections (board_id, posi
 create index if not exists tasks_board_idx    on public.tasks (board_id, section_id, position);
 create index if not exists rules_board_idx    on public.rules (board_id, position);
 
--- No login: the anon key may read and write every board.
--- Anyone who has the app URL and a board slug can see and change that board.
 -- Newer Supabase projects don't grant table access to `anon` automatically,
--- so grant it explicitly (RLS policies below still apply on top of this).
+-- so grant it explicitly. Row level security still decides which rows it can reach.
 grant select, insert, update, delete on public.sections, public.tasks, public.rules, public.projects to anon;
 
 alter table public.sections enable row level security;
 alter table public.tasks    enable row level security;
 alter table public.rules    enable row level security;
 alter table public.projects enable row level security;
-
-drop policy if exists "anon full access" on public.sections;
-drop policy if exists "anon full access" on public.tasks;
-drop policy if exists "anon full access" on public.rules;
-drop policy if exists "anon full access" on public.projects;
-
-create policy "anon full access" on public.sections for all to anon using (true) with check (true);
-create policy "anon full access" on public.tasks    for all to anon using (true) with check (true);
-create policy "anon full access" on public.rules    for all to anon using (true) with check (true);
-create policy "anon full access" on public.projects for all to anon using (true) with check (true);
-
--- ---------------------------------------------------------------------------
--- Realtime: stream row changes on these tables to open boards.
--- Safe to re-run: skips tables that are already published.
--- ---------------------------------------------------------------------------
-do $$
-declare t text;
-begin
-  foreach t in array array['sections', 'tasks', 'rules', 'projects'] loop
-    if not exists (
-      select 1 from pg_publication_tables
-      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t
-    ) then
-      execute format('alter publication supabase_realtime add table public.%I', t);
-    end if;
-  end loop;
-end $$;
