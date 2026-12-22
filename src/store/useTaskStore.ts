@@ -1,0 +1,670 @@
+import { create } from 'zustand'
+import { addDays, format } from 'date-fns'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { requireSupabase } from '../lib/supabase'
+import { evaluateRules } from '../utils/ruleEngine'
+import type {
+  BoardId,
+  LoadStatus,
+  Rule,
+  RuleAction,
+  RuleCondition,
+  Section,
+  Task,
+  TaskPatch,
+} from '../types/task'
+
+// ---------------------------------------------------------------------------
+// Board id (from ?board=<slug>) and local display name
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_BOARD_ID = 'default-team'
+const CURRENT_USER_KEY = 'my-tasks:currentUser'
+
+export function getBoardIdFromUrl(search: string = window.location.search): BoardId {
+  const raw = new URLSearchParams(search).get('board') ?? ''
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return slug || DEFAULT_BOARD_ID
+}
+
+function readCurrentUser(): string | null {
+  try {
+    return localStorage.getItem(CURRENT_USER_KEY)?.trim() || null
+  } catch {
+    return null
+  }
+}
+
+function writeCurrentUser(name: string | null) {
+  try {
+    if (name) localStorage.setItem(CURRENT_USER_KEY, name)
+    else localStorage.removeItem(CURRENT_USER_KEY)
+  } catch {
+    // Storage can be unavailable (private mode, blocked cookies); the name just won't persist.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function newId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+const nowIso = () => new Date().toISOString()
+const day = (offset: number) => format(addDays(new Date(), offset), 'yyyy-MM-dd')
+
+const byPosition = <T extends { position: number }>(a: T, b: T) => a.position - b.position
+
+function maxPosition(items: { position: number }[]): number {
+  return items.reduce((m, i) => Math.max(m, i.position), -1)
+}
+
+function normalizeTask(row: Task): Task {
+  return { ...row, projects: row.projects ?? [], description: row.description ?? '' }
+}
+
+// ---------------------------------------------------------------------------
+// Supabase sync: writes run one at a time, in the order the user made them
+// ---------------------------------------------------------------------------
+
+type DbResult = PromiseLike<{ error: { message: string } | null }>
+
+let syncQueue: Promise<void> = Promise.resolve()
+
+// ---------------------------------------------------------------------------
+// Seed data for an empty board
+// ---------------------------------------------------------------------------
+
+/**
+ * Seed rows use ids derived from the board id, so two clients opening a new board at the
+ * same moment insert the same rows (and the second insert is ignored) instead of duplicates.
+ */
+function buildSeed(boardId: BoardId, currentUser: string | null) {
+  const created_at = nowIso()
+  const sid = (key: string) => `${boardId}:section:${key}`
+
+  const sections: Section[] = [
+    { id: sid('recently-assigned'), name: 'Recently assigned', position: 0, is_locked: true },
+    { id: sid('do-today'), name: 'Do today', position: 1, is_locked: false },
+    { id: sid('do-next-week'), name: 'Do next week', position: 2, is_locked: false },
+    { id: sid('do-later'), name: 'Do later', position: 3, is_locked: false },
+  ].map((s) => ({ ...s, board_id: boardId, is_collapsed: false, created_at }))
+
+  const task = (
+    n: number,
+    fields: Pick<Task, 'section_id' | 'title' | 'position'> & Partial<Task>,
+  ): Task => ({
+    id: `${boardId}:task:seed-${n}`,
+    board_id: boardId,
+    description: '',
+    due_date: null,
+    is_completed: false,
+    completed_at: null,
+    projects: [],
+    assignee: currentUser,
+    assigned_by: null,
+    is_unread: false,
+    created_at,
+    updated_at: created_at,
+    ...fields,
+  })
+
+  const tasks: Task[] = [
+    task(1, {
+      section_id: sid('recently-assigned'),
+      position: 0,
+      title: 'Review the launch checklist before Thursday sync',
+      description: 'Priya flagged three open items in the QA section. Leave comments inline.',
+      due_date: day(2),
+      projects: ['Launch'],
+      assigned_by: 'Priya Shah',
+      is_unread: true,
+    }),
+    task(2, {
+      section_id: sid('do-today'),
+      position: 0,
+      title: 'Draft the onboarding email sequence',
+      description: 'Three emails: welcome, first project tips, invite teammates.',
+      due_date: day(0),
+      projects: ['Launch', 'Marketing'],
+    }),
+    task(3, {
+      section_id: sid('do-today'),
+      position: 1,
+      title: 'Reply to vendor contract questions',
+      due_date: day(-1),
+    }),
+    task(4, {
+      section_id: sid('do-next-week'),
+      position: 0,
+      title: 'Update the on-call runbook for the new alerting setup',
+      due_date: day(6),
+      projects: ['Ops'],
+    }),
+    task(5, {
+      section_id: sid('do-later'),
+      position: 0,
+      title: 'Clean up old folders in the shared drive',
+    }),
+  ]
+
+  const rule = (
+    key: string,
+    position: number,
+    name: string,
+    condition: RuleCondition,
+    action: RuleAction,
+  ): Rule => ({
+    id: `${boardId}:rule:${key}`,
+    board_id: boardId,
+    name,
+    enabled: true,
+    position,
+    condition,
+    action,
+    created_at,
+  })
+
+  const rules: Rule[] = [
+    rule('due-today', 0, 'When due date is today → move to Do today', { type: 'due_today' }, {
+      type: 'move_to_section',
+      section_id: sid('do-today'),
+    }),
+    rule('overdue', 1, 'When a task is overdue → move to Do today', { type: 'overdue' }, {
+      type: 'move_to_section',
+      section_id: sid('do-today'),
+    }),
+  ]
+
+  return { sections, tasks, rules }
+}
+
+async function fetchBoard(db: SupabaseClient, boardId: BoardId) {
+  const [s, t, r] = await Promise.all([
+    db.from('sections').select('*').eq('board_id', boardId).order('position'),
+    db.from('tasks').select('*').eq('board_id', boardId).order('position'),
+    db.from('rules').select('*').eq('board_id', boardId).order('position'),
+  ])
+  const error = s.error ?? t.error ?? r.error
+  if (error) throw new Error(error.message)
+  return {
+    sections: (s.data ?? []) as Section[],
+    tasks: ((t.data ?? []) as Task[]).map(normalizeTask),
+    rules: (r.data ?? []) as Rule[],
+  }
+}
+
+async function seedBoard(db: SupabaseClient, boardId: BoardId, currentUser: string | null) {
+  const seed = buildSeed(boardId, currentUser)
+  // Sequential: tasks and rules reference sections.
+  const steps: [string, Record<string, unknown>[]][] = [
+    ['sections', seed.sections as unknown as Record<string, unknown>[]],
+    ['tasks', seed.tasks as unknown as Record<string, unknown>[]],
+    ['rules', seed.rules as unknown as Record<string, unknown>[]],
+  ]
+  for (const [table, rows] of steps) {
+    const { error } = await db.from(table).upsert(rows, { onConflict: 'id', ignoreDuplicates: true })
+    if (error) throw new Error(`Seeding ${table} failed: ${error.message}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated external assignment
+// ---------------------------------------------------------------------------
+
+const ASSIGNERS = ['Priya Shah', 'Marcus Lee', 'Ana Costa', 'Jonas Weber', 'Sam Okafor']
+const ASSIGNED_TEMPLATES: { title: string; projects: string[]; dueIn: number | null }[] = [
+  { title: 'Sign off on the pricing page copy', projects: ['Launch', 'Marketing'], dueIn: 1 },
+  { title: 'Rotate the staging database credentials', projects: ['Ops'], dueIn: 0 },
+  { title: 'Give feedback on the Q3 roadmap draft', projects: [], dueIn: 4 },
+  { title: 'Fix the broken link in the help center footer', projects: ['Support'], dueIn: 2 },
+  { title: 'Confirm headcount for the team offsite', projects: [], dueIn: 7 },
+  { title: 'Review incident report from last Tuesday', projects: ['Ops'], dueIn: null },
+]
+
+const pick = <T,>(items: T[]): T => items[Math.floor(Math.random() * items.length)]
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+export interface NewRule {
+  name: string
+  condition: RuleCondition
+  action: RuleAction
+  enabled?: boolean
+}
+
+export interface TaskStore {
+  boardId: BoardId
+  sections: Section[]
+  tasks: Task[]
+  rules: Rule[]
+  status: LoadStatus
+  /** Load error (the board could not be fetched or seeded). */
+  error: string | null
+  /** Last failed write; the store reloads from Supabase after one. */
+  syncError: string | null
+  currentUser: string | null
+  /** Task shown in the Task Drawer. */
+  openTaskId: string | null
+
+  init: () => Promise<void>
+  refresh: () => Promise<void>
+  setCurrentUser: (name: string | null) => void
+  clearSyncError: () => void
+
+  addSection: (name: string) => string
+  renameSection: (id: string, name: string) => void
+  deleteSection: (id: string) => void
+  /** Pass section ids in the new order; the locked intake section always stays first. */
+  reorderSections: (orderedIds: string[]) => void
+  toggleSectionCollapsed: (id: string) => void
+
+  addTask: (sectionId: string, title: string, fields?: TaskPatch) => string
+  updateTask: (id: string, patch: TaskPatch) => void
+  toggleTaskComplete: (id: string) => void
+  deleteTask: (id: string) => void
+  /** Moves a task to `toIndex` within `toSectionId` (same or another section). */
+  moveTask: (id: string, toSectionId: string, toIndex: number) => void
+  /** Opens the Task Drawer and clears the unread dot. */
+  openTask: (id: string) => void
+  closeTask: () => void
+  /** Adds an unread task "assigned by a teammate" to the top of Recently assigned. */
+  simulateAssignedTask: () => string
+
+  addRule: (rule: NewRule) => string
+  updateRule: (id: string, patch: Partial<NewRule>) => void
+  deleteRule: (id: string) => void
+  /** Applies automation rules to all tasks, or only to `taskIds`. */
+  runRules: (taskIds?: string[]) => void
+}
+
+let initPromise: Promise<void> | null = null
+
+export const useTaskStore = create<TaskStore>()((set, get) => {
+  /** Queues a Supabase write. On failure, records the error and reloads server state. */
+  const sync = (label: string, op: (db: SupabaseClient) => DbResult) => {
+    syncQueue = syncQueue.then(async () => {
+      try {
+        const { error } = await op(requireSupabase())
+        if (error) throw new Error(error.message)
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e)
+        console.error(`[sync] ${label} failed:`, message)
+        set({ syncError: `${label} failed: ${message}` })
+        await reload()
+      }
+    })
+  }
+
+  const reload = async () => {
+    const data = await fetchBoard(requireSupabase(), get().boardId)
+    set({ ...data, status: 'ready', error: null })
+  }
+
+  const upsertTasks = (label: string, rows: Task[]) => {
+    if (rows.length > 0) sync(label, (db) => db.from('tasks').upsert(rows))
+  }
+
+  const intakeSection = () => get().sections.find((s) => s.is_locked)
+
+  return {
+    boardId: getBoardIdFromUrl(),
+    sections: [],
+    tasks: [],
+    rules: [],
+    status: 'idle',
+    error: null,
+    syncError: null,
+    currentUser: readCurrentUser(),
+    openTaskId: null,
+
+    // -- Loading -------------------------------------------------------------
+
+    init: () => {
+      // React StrictMode mounts effects twice; load (and seed) only once.
+      initPromise ??= (async () => {
+        const boardId = getBoardIdFromUrl()
+        set({ boardId, status: 'loading', error: null })
+        try {
+          const db = requireSupabase()
+          let data = await fetchBoard(db, boardId)
+          if (data.sections.length === 0) {
+            await seedBoard(db, boardId, get().currentUser)
+            data = await fetchBoard(db, boardId)
+          }
+          set({ ...data, status: 'ready' })
+
+          if (!data.sections.some((s) => s.is_locked)) {
+            // Board exists but lost its intake section: put it back at the top.
+            const intake: Section = {
+              id: `${boardId}:section:recently-assigned`,
+              board_id: boardId,
+              name: 'Recently assigned',
+              position: Math.min(0, ...data.sections.map((s) => s.position)) - 1,
+              is_locked: true,
+              is_collapsed: false,
+              created_at: nowIso(),
+            }
+            set((st) => ({ sections: [intake, ...st.sections] }))
+            sync('Restore Recently assigned', (db) => db.from('sections').upsert(intake))
+          }
+
+          get().runRules()
+        } catch (e) {
+          initPromise = null
+          set({ status: 'error', error: e instanceof Error ? e.message : String(e) })
+        }
+      })()
+      return initPromise
+    },
+
+    refresh: async () => {
+      try {
+        await reload()
+      } catch (e) {
+        set({ syncError: e instanceof Error ? e.message : String(e) })
+      }
+    },
+
+    setCurrentUser: (name) => {
+      const clean = name?.trim() || null
+      writeCurrentUser(clean)
+      set({ currentUser: clean })
+    },
+
+    clearSyncError: () => set({ syncError: null }),
+
+    // -- Sections ------------------------------------------------------------
+
+    addSection: (name) => {
+      const section: Section = {
+        id: newId(),
+        board_id: get().boardId,
+        name: name.trim() || 'Untitled section',
+        position: maxPosition(get().sections) + 1,
+        is_locked: false,
+        is_collapsed: false,
+        created_at: nowIso(),
+      }
+      set((s) => ({ sections: [...s.sections, section] }))
+      sync('Add section', (db) => db.from('sections').insert(section))
+      return section.id
+    },
+
+    renameSection: (id, name) => {
+      const section = get().sections.find((s) => s.id === id)
+      const clean = name.trim()
+      if (!section || section.is_locked || !clean || clean === section.name) return
+      set((s) => ({ sections: s.sections.map((x) => (x.id === id ? { ...x, name: clean } : x)) }))
+      sync('Rename section', (db) => db.from('sections').update({ name: clean }).eq('id', id))
+    },
+
+    deleteSection: (id) => {
+      const { sections, tasks } = get()
+      const section = sections.find((s) => s.id === id)
+      if (!section || section.is_locked) return
+
+      // Keep the section's tasks: move them to the end of the nearest remaining section.
+      const remaining = sections.filter((s) => s.id !== id).sort(byPosition)
+      const fallback =
+        [...remaining].reverse().find((s) => !s.is_locked && s.position < section.position) ??
+        remaining.find((s) => !s.is_locked) ??
+        remaining[0]
+      let next = maxPosition(tasks.filter((t) => t.section_id === fallback.id)) + 1
+      const updated_at = nowIso()
+      const moved = tasks
+        .filter((t) => t.section_id === id)
+        .sort(byPosition)
+        .map((t) => ({ ...t, section_id: fallback.id, position: next++, updated_at }))
+      const movedById = new Map(moved.map((t) => [t.id, t]))
+
+      set((s) => ({
+        sections: s.sections.filter((x) => x.id !== id),
+        tasks: s.tasks.map((t) => movedById.get(t.id) ?? t),
+      }))
+      upsertTasks('Move tasks out of deleted section', moved)
+      sync('Delete section', (db) => db.from('sections').delete().eq('id', id))
+    },
+
+    reorderSections: (orderedIds) => {
+      const byId = new Map(get().sections.map((s) => [s.id, s]))
+      const ordered = orderedIds.map((id) => byId.get(id)).filter((s): s is Section => !!s)
+      // Include any section the caller left out, keeping its relative order.
+      for (const s of [...byId.values()].sort(byPosition)) if (!ordered.includes(s)) ordered.push(s)
+      const locked = ordered.filter((s) => s.is_locked)
+      const result = [...locked, ...ordered.filter((s) => !s.is_locked)].map((s, position) => ({
+        ...s,
+        position,
+      }))
+      const changed = result.filter((s) => byId.get(s.id)!.position !== s.position)
+      if (changed.length === 0) return
+      set({ sections: result })
+      sync('Reorder sections', (db) => db.from('sections').upsert(changed))
+    },
+
+    toggleSectionCollapsed: (id) => {
+      const section = get().sections.find((s) => s.id === id)
+      if (!section) return
+      const is_collapsed = !section.is_collapsed
+      set((s) => ({ sections: s.sections.map((x) => (x.id === id ? { ...x, is_collapsed } : x)) }))
+      sync('Collapse section', (db) => db.from('sections').update({ is_collapsed }).eq('id', id))
+    },
+
+    // -- Tasks ---------------------------------------------------------------
+
+    addTask: (sectionId, title, fields = {}) => {
+      const { boardId, currentUser, tasks } = get()
+      const created_at = nowIso()
+      const task: Task = {
+        id: newId(),
+        board_id: boardId,
+        section_id: sectionId,
+        title: title.trim() || 'Untitled task',
+        description: '',
+        position: maxPosition(tasks.filter((t) => t.section_id === sectionId)) + 1,
+        due_date: null,
+        is_completed: false,
+        completed_at: null,
+        projects: [], // Tasks created in My Tasks start private.
+        assignee: currentUser,
+        assigned_by: null,
+        is_unread: false,
+        created_at,
+        updated_at: created_at,
+        ...fields,
+      }
+      set((s) => ({ tasks: [...s.tasks, task] }))
+      sync('Add task', (db) => db.from('tasks').insert(task))
+      get().runRules([task.id])
+      return task.id
+    },
+
+    updateTask: (id, patch) => {
+      const task = get().tasks.find((t) => t.id === id)
+      if (!task) return
+      const full: TaskPatch & { updated_at: string } = { ...patch, updated_at: nowIso() }
+      if (patch.is_completed !== undefined && patch.is_completed !== task.is_completed) {
+        full.completed_at = patch.is_completed ? full.updated_at : null
+      }
+      set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, ...full } : t)) }))
+      sync('Update task', (db) => db.from('tasks').update(full).eq('id', id))
+      get().runRules([id])
+    },
+
+    toggleTaskComplete: (id) => {
+      const task = get().tasks.find((t) => t.id === id)
+      if (task) get().updateTask(id, { is_completed: !task.is_completed })
+    },
+
+    deleteTask: (id) => {
+      if (!get().tasks.some((t) => t.id === id)) return
+      set((s) => ({
+        tasks: s.tasks.filter((t) => t.id !== id),
+        openTaskId: s.openTaskId === id ? null : s.openTaskId,
+      }))
+      sync('Delete task', (db) => db.from('tasks').delete().eq('id', id))
+    },
+
+    moveTask: (id, toSectionId, toIndex) => {
+      const { tasks, sections } = get()
+      const task = tasks.find((t) => t.id === id)
+      if (!task || !sections.some((s) => s.id === toSectionId)) return
+
+      const fromSectionId = task.section_id
+      const target = tasks
+        .filter((t) => t.section_id === toSectionId && t.id !== id)
+        .sort(byPosition)
+      const index = Math.max(0, Math.min(toIndex, target.length))
+      target.splice(index, 0, { ...task, section_id: toSectionId })
+
+      const source =
+        fromSectionId === toSectionId
+          ? []
+          : tasks.filter((t) => t.section_id === fromSectionId && t.id !== id).sort(byPosition)
+
+      // Renumber both affected sections; only write rows whose section or position changed.
+      const updated_at = nowIso()
+      const original = new Map(tasks.map((t) => [t.id, t]))
+      const changed: Task[] = []
+      for (const list of [target, source]) {
+        list.forEach((t, position) => {
+          const before = original.get(t.id)!
+          if (before.position !== position || before.section_id !== t.section_id) {
+            changed.push({ ...t, position, updated_at })
+          }
+        })
+      }
+      if (changed.length === 0) return
+
+      const changedById = new Map(changed.map((t) => [t.id, t]))
+      set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
+      upsertTasks('Move task', changed)
+    },
+
+    openTask: (id) => {
+      set({ openTaskId: id })
+      if (get().tasks.find((t) => t.id === id)?.is_unread) get().updateTask(id, { is_unread: false })
+    },
+
+    closeTask: () => set({ openTaskId: null }),
+
+    simulateAssignedTask: () => {
+      const { boardId, currentUser, tasks } = get()
+      const intake = intakeSection()
+      if (!intake) throw new Error('The Recently assigned section is missing.')
+
+      const template = pick(ASSIGNED_TEMPLATES)
+      const assigners = ASSIGNERS.filter((n) => n !== currentUser)
+      const created_at = nowIso()
+      const intakeTasks = tasks.filter((t) => t.section_id === intake.id)
+      const task: Task = {
+        id: newId(),
+        board_id: boardId,
+        section_id: intake.id,
+        title: template.title,
+        description: '',
+        // Newest assignment goes to the top of the intake section.
+        position: Math.min(0, ...intakeTasks.map((t) => t.position)) - 1,
+        due_date: template.dueIn === null ? null : day(template.dueIn),
+        is_completed: false,
+        completed_at: null,
+        projects: template.projects,
+        assignee: currentUser,
+        assigned_by: pick(assigners),
+        is_unread: true,
+        created_at,
+        updated_at: created_at,
+      }
+      set((s) => ({ tasks: [...s.tasks, task] }))
+      sync('Add assigned task', (db) => db.from('tasks').insert(task))
+      return task.id
+    },
+
+    // -- Rules ---------------------------------------------------------------
+
+    addRule: ({ name, condition, action, enabled = true }) => {
+      const rule: Rule = {
+        id: newId(),
+        board_id: get().boardId,
+        name: name.trim() || 'Untitled rule',
+        enabled,
+        position: maxPosition(get().rules) + 1,
+        condition,
+        action,
+        created_at: nowIso(),
+      }
+      set((s) => ({ rules: [...s.rules, rule] }))
+      sync('Add rule', (db) => db.from('rules').insert(rule))
+      get().runRules()
+      return rule.id
+    },
+
+    updateRule: (id, patch) => {
+      if (!get().rules.some((r) => r.id === id)) return
+      set((s) => ({ rules: s.rules.map((r) => (r.id === id ? { ...r, ...patch } : r)) }))
+      sync('Update rule', (db) => db.from('rules').update(patch).eq('id', id))
+      get().runRules()
+    },
+
+    deleteRule: (id) => {
+      if (!get().rules.some((r) => r.id === id)) return
+      set((s) => ({ rules: s.rules.filter((r) => r.id !== id) }))
+      sync('Delete rule', (db) => db.from('rules').delete().eq('id', id))
+    },
+
+    runRules: (taskIds) => {
+      const { tasks, rules, sections } = get()
+      const effects = evaluateRules(
+        tasks,
+        rules,
+        sections,
+        new Date(),
+        taskIds ? new Set(taskIds) : undefined,
+      )
+      if (effects.length === 0) return
+
+      // Tasks moved by a rule go to the end of their new section.
+      const nextPosition = new Map<string, number>()
+      const updated_at = nowIso()
+      const changed = effects.map(({ taskId, patch }) => {
+        const task = tasks.find((t) => t.id === taskId)!
+        const next: Task = { ...task, ...patch, updated_at }
+        if (patch.section_id && patch.section_id !== task.section_id) {
+          const sectionId = patch.section_id
+          const pos =
+            nextPosition.get(sectionId) ??
+            maxPosition(tasks.filter((t) => t.section_id === sectionId)) + 1
+          next.position = pos
+          nextPosition.set(sectionId, pos + 1)
+        }
+        return next
+      })
+
+      const changedById = new Map(changed.map((t) => [t.id, t]))
+      set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
+      upsertTasks('Apply automation rules', changed)
+    },
+  }
+})
+
+// Selectors ---------------------------------------------------------------
+// Zustand v5 needs selectors that return a stable value. Select the raw arrays
+// (`useTaskStore((s) => s.tasks)`) and derive with these inside useMemo, or wrap
+// array-returning selectors with `useShallow` from 'zustand/react/shallow'.
+
+export const sortSections = (sections: Section[]) => [...sections].sort(byPosition)
+
+export const tasksInSection = (tasks: Task[], sectionId: string) =>
+  tasks.filter((t) => t.section_id === sectionId).sort(byPosition)
+
+export const selectUnreadCount = (s: TaskStore) => s.tasks.filter((t) => t.is_unread).length

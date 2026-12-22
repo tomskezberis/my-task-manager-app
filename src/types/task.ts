@@ -1,0 +1,68 @@
+/** A workspace is identified only by its slug from `?board=<slug>`. */
+export type BoardId = string
+
+export interface Section {
+  id: string
+  board_id: BoardId
+  name: string
+  /** Order of the section in both List and Board views (ascending). */
+  position: number
+  /** The "Recently assigned" intake section is locked: it cannot be renamed, moved or deleted. */
+  is_locked: boolean
+  is_collapsed: boolean
+  created_at: string
+}
+
+export interface Task {
+  id: string
+  board_id: BoardId
+  section_id: string
+  title: string
+  description: string
+  /** Order within its section (ascending). */
+  position: number
+  /** Calendar date as `yyyy-MM-dd`, or null when there is no due date. */
+  due_date: string | null
+  is_completed: boolean
+  completed_at: string | null
+  /** Empty array = Private task. Otherwise the project chips shown on the task. */
+  projects: string[]
+  /** Display name of the person the task is assigned to. */
+  assignee: string | null
+  /** Display name of the person who assigned it (externally assigned tasks only). */
+  assigned_by: string | null
+  /** Blue dot: true until the task is opened in the Task Drawer. */
+  is_unread: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** Fields a caller may change through `updateTask`. */
+export type TaskPatch = Partial<
+  Omit<Task, 'id' | 'board_id' | 'created_at' | 'updated_at'>
+>
+
+export type RuleCondition =
+  | { type: 'due_today' }
+  | { type: 'overdue' }
+  /** Due between tomorrow and `days` days from today (inclusive). */
+  | { type: 'due_within_days'; days: number }
+  | { type: 'has_project'; project: string }
+
+export type RuleAction =
+  | { type: 'move_to_section'; section_id: string }
+  | { type: 'mark_complete' }
+
+export interface Rule {
+  id: string
+  board_id: BoardId
+  name: string
+  enabled: boolean
+  /** Rules are evaluated in ascending position; the first matching rule wins for a task. */
+  position: number
+  condition: RuleCondition
+  action: RuleAction
+  created_at: string
+}
+
+export type LoadStatus = 'idle' | 'loading' | 'ready' | 'error'
