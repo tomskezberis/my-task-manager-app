@@ -1,4 +1,6 @@
 @import "tailwindcss";
+/* Words in test files are not class names; keep them out of the released CSS. */
+@source not "../tests";
 
 /* `dark:` utilities apply inside <html class="dark">. */
 @custom-variant dark (&:where(.dark, .dark *));
