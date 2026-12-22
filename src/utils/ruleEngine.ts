@@ -40,7 +40,7 @@ function actionPatch(task: Task, rule: Rule, sectionIds: Set<string>, now: Date)
       return { section_id: action.section_id }
     case 'mark_complete':
       if (task.is_completed) return null
-      return { is_completed: true, completed_at: now.toISOString() }
+      return { is_completed: true, completed_at: now.toISOString(), is_unread: false }
   }
 }
 

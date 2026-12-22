@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
-import { CircleExclamationPoint, Columns3, LoaderCircle, RefreshCw } from 'lucide-react'
+import { CircleExclamationPoint, LoaderCircle, RefreshCw } from 'lucide-react'
+import BoardView from './components/BoardView'
 import Header from './components/Header'
 import ListView from './components/ListView'
 import TaskDrawer from './components/TaskDrawer'
@@ -11,6 +12,7 @@ export default function App() {
   const error = useTaskStore((s) => s.error)
   const boardId = useTaskStore((s) => s.boardId)
   const viewMode = useTaskStore((s) => s.viewMode)
+  const sortBy = useTaskStore((s) => s.sortBy)
 
   useEffect(() => {
     void init()
@@ -52,15 +54,17 @@ export default function App() {
   return (
     <div className="min-h-screen">
       <Header />
-      <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
-        {viewMode === 'list' ? (
-          <ListView />
-        ) : (
-          <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-neutral-300 bg-white py-16 text-neutral-500">
-            <Columns3 className="size-6" aria-hidden />
-            <p className="text-sm">Board view isn't built yet. Switch back to List to see your tasks.</p>
-          </div>
+      <main
+        className={
+          viewMode === 'list' ? 'mx-auto max-w-5xl px-4 py-6 sm:px-6' : 'px-4 py-6 sm:px-6'
+        }
+      >
+        {sortBy !== 'manual' && (
+          <p className={`mb-3 text-xs text-neutral-500 ${viewMode === 'board' ? 'mx-auto max-w-5xl' : ''}`}>
+            Sorted by {sortBy === 'dueDate' ? 'due date' : 'title'}. Switch Sort to Manual to drag tasks.
+          </p>
         )}
+        {viewMode === 'list' ? <ListView /> : <BoardView />}
       </main>
       <TaskDrawer />
     </div>

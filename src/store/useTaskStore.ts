@@ -509,6 +509,8 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       if (patch.is_completed !== undefined && patch.is_completed !== task.is_completed) {
         full.completed_at = patch.is_completed ? full.updated_at : null
       }
+      // A finished task needs no attention, so it shouldn't keep the unread dot or the "new" badge.
+      if (full.is_completed && task.is_unread) full.is_unread = false
       set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, ...full } : t)) }))
       sync('Update task', (db) => db.from('tasks').update(full).eq('id', id))
       get().runRules([id])
