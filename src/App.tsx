@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { CircleExclamationPoint, Columns3, LoaderCircle, RefreshCw } from 'lucide-react'
 import Header from './components/Header'
 import ListView from './components/ListView'
+import TaskDrawer from './components/TaskDrawer'
 import { useTaskStore } from './store/useTaskStore'
 
 export default function App() {
@@ -61,6 +62,7 @@ export default function App() {
           </div>
         )}
       </main>
+      <TaskDrawer />
     </div>
   )
 }
