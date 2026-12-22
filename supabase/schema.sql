@@ -77,3 +77,20 @@ create policy "anon full access" on public.sections for all to anon using (true)
 create policy "anon full access" on public.tasks    for all to anon using (true) with check (true);
 create policy "anon full access" on public.rules    for all to anon using (true) with check (true);
 create policy "anon full access" on public.projects for all to anon using (true) with check (true);
+
+-- ---------------------------------------------------------------------------
+-- Realtime: stream row changes on these tables to open boards.
+-- Safe to re-run: skips tables that are already published.
+-- ---------------------------------------------------------------------------
+do $$
+declare t text;
+begin
+  foreach t in array array['sections', 'tasks', 'rules', 'projects'] loop
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
+end $$;

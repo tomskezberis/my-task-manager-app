@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   closestCenter,
   closestCorners,
@@ -55,6 +55,9 @@ export default function TaskDndProvider({
   // In a project view only that project's tasks are shown; sections stay the same.
   const project = useTaskStore((s) => activeProjectOf(s.activeView))
   const moveTask = useTaskStore((s) => s.moveTask)
+  // Live updates are held during a drag so the list doesn't shift under the pointer.
+  const setDragging = useTaskStore((s) => s.setDragging)
+  useEffect(() => () => setDragging(false), [setDragging])
   const dragEnabled = sortBy === 'manual'
 
   const baseColumns = useMemo(() => {
@@ -124,6 +127,7 @@ export default function TaskDndProvider({
   }
 
   const onDragStart = ({ active }: DragStartEvent) => {
+    setDragging(true)
     setActiveId(String(active.id))
     setDragColumns(baseColumns)
     setOverSectionId(sectionOfTask(baseColumns, String(active.id)) ?? null)
@@ -159,7 +163,21 @@ export default function TaskDndProvider({
     setDragColumns(next)
   }
 
-  const onDragEnd = ({ active, over }: DragEndEvent) => {
+  const onDragEnd = (event: DragEndEvent) => {
+    // The move is queued as a save before live updates resume, so they wait for it.
+    try {
+      drop(event)
+    } finally {
+      setDragging(false)
+    }
+  }
+
+  const onDragCancel = () => {
+    reset()
+    setDragging(false)
+  }
+
+  const drop = ({ active, over }: DragEndEvent) => {
     // The ref holds the newest preview even if the last dragOver hasn't re-rendered yet.
     const cols = dragColumns ? columnsRef.current : null
     reset()
@@ -217,7 +235,7 @@ export default function TaskDndProvider({
         onDragStart={onDragStart}
         onDragOver={onDragOver}
         onDragEnd={onDragEnd}
-        onDragCancel={reset}
+        onDragCancel={onDragCancel}
       >
         {children}
         <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0, 0, 1)' }}>

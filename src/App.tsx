@@ -45,6 +45,27 @@ export default function App() {
     void init()
   }, [init])
 
+  // Live updates: subscribe once the board has loaded; catch up after sleep or going offline.
+  const ready = status === 'ready'
+  useEffect(() => {
+    if (!ready) return
+    const store = useTaskStore.getState()
+    store.startRealtime()
+    let hiddenAt = 0
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') hiddenAt = Date.now()
+      else if (hiddenAt && Date.now() - hiddenAt > 30_000) store.resyncRealtime()
+    }
+    const onOnline = () => store.resyncRealtime()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+      store.stopRealtime()
+    }
+  }, [ready, boardId])
+
   if (status === 'idle' || status === 'loading') {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 text-neutral-500">

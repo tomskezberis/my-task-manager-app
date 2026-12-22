@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { addDays, format } from 'date-fns'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { subscribeToBoard, type RealtimeStatus, type RemoteChange } from '../lib/realtime'
 import { requireSupabase } from '../lib/supabase'
 import { applyTheme, readThemePreference, writeThemePreference, type ThemePreference } from '../lib/theme'
 import { applyLanguage, readLanguage, writeLanguage } from '../i18n/language'
@@ -83,6 +84,63 @@ function normalizeTask(row: Task): Task {
 type DbResult = PromiseLike<{ error: { message: string } | null }>
 
 let syncQueue: Promise<void> = Promise.resolve()
+/** Writes queued or running. Live updates are held while this is above zero. */
+let pendingWrites = 0
+
+// ---------------------------------------------------------------------------
+// Live updates (Supabase Realtime)
+//
+// Every write this tab makes comes back as a Realtime event a moment later, and so do
+// teammates' writes. Applying our own echoes while newer local edits are still being saved
+// would briefly show stale values, and applying anything mid-drag would move the list under
+// the pointer. So incoming changes are held while this tab is saving, dragging or refreshing
+// (plus a short grace period for late echoes), then applied together in server order. The
+// final state equals the server's, and merges that change nothing are skipped.
+// Remote changes never run the rules: the tab that made the change already did.
+// ---------------------------------------------------------------------------
+
+const ECHO_GRACE_MS = 1200
+let dragging = false
+let refreshing = false
+let refreshWanted = false
+let graceUntil = 0
+let heldChanges: RemoteChange[] = []
+let flushTimer: ReturnType<typeof setTimeout> | undefined
+/** Identifies the live subscription, so status callbacks from a closed one are ignored. */
+let liveToken: object | null = null
+let stopChannel: (() => void) | null = null
+
+const isHolding = () => pendingWrites > 0 || dragging || refreshing || Date.now() < graceUntil
+
+/** Same row content? Timestamps are compared as instants (Postgres and JS format them differently). */
+function sameRow(a: object, b: object): boolean {
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  for (const key of Object.keys(right)) {
+    const x = left[key]
+    const y = right[key]
+    if (key.endsWith('_at') && typeof x === 'string' && typeof y === 'string') {
+      if (Date.parse(x) !== Date.parse(y)) return false
+    } else if (JSON.stringify(x) !== JSON.stringify(y)) {
+      return false
+    }
+  }
+  return true
+}
+
+/** Upserts or removes one row by id. Returns the same array when nothing changes. */
+function mergeRow<T extends { id: string }>(rows: T[], change: RemoteChange, toRow: (r: Record<string, unknown>) => T): T[] {
+  if (change.type === 'delete') {
+    return rows.some((r) => r.id === change.id) ? rows.filter((r) => r.id !== change.id) : rows
+  }
+  const row = toRow(change.row)
+  const index = rows.findIndex((r) => r.id === row.id)
+  if (index < 0) return [...rows, row]
+  if (sameRow(rows[index], row)) return rows
+  const next = rows.slice()
+  next[index] = row
+  return next
+}
 
 // ---------------------------------------------------------------------------
 // Seed data for an empty board
@@ -280,6 +338,8 @@ export interface TaskStore {
   error: string | null
   /** Last failed write; the store reloads from Supabase after one. */
   syncError: SyncError | null
+  /** Live-update connection for this board. */
+  realtimeStatus: RealtimeStatus
   /** Interface language, saved per device. */
   language: Language
   currentUser: string | null
@@ -340,6 +400,14 @@ export interface TaskStore {
   deleteRule: (id: string) => void
   /** Applies automation rules to all tasks, or only to `taskIds`, and reports what changed. */
   runRules: (taskIds?: string[]) => RuleRunResult
+
+  /** Subscribes to live changes for the current board (replacing any earlier subscription). */
+  startRealtime: () => void
+  stopRealtime: () => void
+  /** After the tab wakes up or comes back online: refresh, and reconnect if needed. */
+  resyncRealtime: () => void
+  /** While true, live changes are held so an active drag isn't disturbed. */
+  setDragging: (dragging: boolean) => void
 }
 
 let initPromise: Promise<void> | null = null
@@ -347,6 +415,9 @@ let initPromise: Promise<void> | null = null
 export const useTaskStore = create<TaskStore>()((set, get) => {
   /** Queues a Supabase write. On failure, records the error and reloads server state. */
   const sync = (label: SyncAction, op: (db: SupabaseClient) => DbResult) => {
+    pendingWrites++
+    clearTimeout(flushTimer)
+    flushTimer = undefined
     syncQueue = syncQueue.then(async () => {
       try {
         const { error } = await op(requireSupabase())
@@ -355,9 +426,91 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         const message = e instanceof Error ? e.message : String(e)
         console.error(`[sync] ${label} failed:`, message)
         set({ syncError: { action: label, message } })
-        await reload()
+        await reload().catch(() => {})
+      } finally {
+        pendingWrites--
+        if (pendingWrites === 0) {
+          graceUntil = Date.now() + ECHO_GRACE_MS
+          scheduleFlush()
+        }
       }
     })
+  }
+
+  // -- Live updates ----------------------------------------------------------
+
+  const scheduleFlush = () => {
+    clearTimeout(flushTimer)
+    flushTimer = undefined
+    // Saving, dragging and refreshing call this again when they finish.
+    if (pendingWrites > 0 || dragging || refreshing) return
+    flushTimer = setTimeout(flush, Math.max(0, graceUntil - Date.now()))
+  }
+
+  const flush = () => {
+    flushTimer = undefined
+    if (isHolding()) return scheduleFlush()
+    if (refreshWanted) return void silentRefresh()
+    if (heldChanges.length === 0) return
+    const changes = heldChanges
+    heldChanges = []
+    applyChanges(changes)
+  }
+
+  const applyChanges = (changes: RemoteChange[]) => {
+    set((s) => {
+      let { sections, tasks, rules, projectRows } = s
+      for (const change of changes) {
+        if (change.table === 'sections') sections = mergeRow(sections, change, (r) => r as unknown as Section)
+        else if (change.table === 'tasks') tasks = mergeRow(tasks, change, (r) => normalizeTask(r as unknown as Task))
+        else if (change.table === 'rules') rules = mergeRow(rules, change, (r) => r as unknown as Rule)
+        else projectRows = mergeRow(projectRows, change, (r) => r as unknown as ProjectRow)
+      }
+      if (sections === s.sections && tasks === s.tasks && rules === s.rules && projectRows === s.projectRows) {
+        return s
+      }
+      // Only board data changes. View, sort, filters, theme and language are left alone;
+      // the task drawer closes only if its task was deleted.
+      const openTaskId = s.openTaskId && tasks.some((t) => t.id === s.openTaskId) ? s.openTaskId : null
+      return { sections, tasks, rules, projectRows, openTaskId }
+    })
+  }
+
+  const receive = (change: RemoteChange) => {
+    if (isHolding() || heldChanges.length > 0) {
+      heldChanges.push(change)
+      if (!flushTimer) scheduleFlush()
+    } else {
+      applyChanges([change])
+    }
+  }
+
+  /** Re-reads the board without a loading state, e.g. after reconnecting. Waits for local saves and drags. */
+  const silentRefresh = async () => {
+    if (pendingWrites > 0 || dragging || refreshing) {
+      refreshWanted = true
+      return
+    }
+    refreshWanted = false
+    refreshing = true
+    try {
+      const data = await fetchBoard(requireSupabase(), get().boardId)
+      if (pendingWrites > 0 || dragging) {
+        // A local edit started meanwhile, so this snapshot may predate it. Try again after.
+        refreshWanted = true
+      } else {
+        set((s) => ({
+          ...data,
+          openTaskId: s.openTaskId && data.tasks.some((t) => t.id === s.openTaskId) ? s.openTaskId : null,
+        }))
+      }
+    } catch (e) {
+      console.warn('[realtime] refresh failed:', e instanceof Error ? e.message : e)
+    } finally {
+      refreshing = false
+      // Changes held during the fetch are applied on top of the snapshot (they are idempotent).
+      scheduleFlush()
+    }
   }
 
   const reload = async () => {
@@ -379,6 +532,7 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     status: 'idle',
     error: null,
     syncError: null,
+    realtimeStatus: 'connecting',
     currentUser: readCurrentUser(),
     projectRows: [],
     activeView: 'my_tasks',
@@ -776,6 +930,38 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
       upsertTasks('sync.applyRules', changed)
       return result
+    },
+
+    // -- Live updates --------------------------------------------------------
+
+    startRealtime: () => {
+      get().stopRealtime()
+      const token = {}
+      liveToken = token
+      stopChannel = subscribeToBoard(requireSupabase(), get().boardId, receive, (status) => {
+        if (liveToken !== token) return
+        set({ realtimeStatus: status })
+        // Changes made while (re)connecting weren't delivered: catch up once subscribed.
+        if (status === 'connected') void silentRefresh()
+      })
+    },
+
+    stopRealtime: () => {
+      liveToken = null
+      stopChannel?.()
+      stopChannel = null
+    },
+
+    resyncRealtime: () => {
+      if (!liveToken) return
+      if (get().realtimeStatus === 'connected') void silentRefresh()
+      else get().startRealtime()
+    },
+
+    setDragging: (value) => {
+      if (dragging === value) return
+      dragging = value
+      if (!value) scheduleFlush()
     },
   }
 })

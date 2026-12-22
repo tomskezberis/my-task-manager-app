@@ -16,6 +16,7 @@ import {
   type SortBy,
   type ViewMode,
 } from '../store/useTaskStore'
+import type { RealtimeStatus } from '../lib/realtime'
 import { useT } from '../i18n/useT'
 import type { TranslationKey } from '../i18n/translations'
 import { projectColor, projectDotColor } from '../utils/projectColor'
@@ -39,6 +40,7 @@ export default function Header({ onCustomize }: HeaderProps) {
   const currentUser = useTaskStore((s) => s.currentUser)
   const syncError = useTaskStore((s) => s.syncError)
   const unreadCount = useTaskStore(selectUnreadCount)
+  const realtimeStatus = useTaskStore((s) => s.realtimeStatus)
   const project = useTaskStore((s) => activeProjectOf(s.activeView))
   const sidebarOpen = useTaskStore((s) => s.sidebarOpen)
   const setSidebarOpen = useTaskStore((s) => s.setSidebarOpen)
@@ -99,6 +101,7 @@ export default function Header({ onCustomize }: HeaderProps) {
             <p className="truncate text-xs text-neutral-500">
               {project ? t('header.projectOnBoard') : t('header.board')}{' '}
               <span className="font-mono">{boardId}</span>
+              <LiveDot status={realtimeStatus} label={t(`realtime.${realtimeStatus}`)} />
             </p>
           </div>
         </div>
@@ -208,5 +211,21 @@ export default function Header({ onCustomize }: HeaderProps) {
         </div>
       )}
     </header>
+  )
+}
+
+/** Small connection indicator next to the board name; the label is the tooltip and screen reader text. */
+function LiveDot({ status, label }: { status: RealtimeStatus; label: string }) {
+  const color =
+    status === 'connected'
+      ? 'bg-emerald-500'
+      : status === 'connecting'
+        ? 'animate-pulse bg-amber-400'
+        : 'bg-amber-500'
+  return (
+    <span title={label} className="ml-1.5 inline-flex size-3 items-center justify-center align-middle">
+      <span className={`size-1.5 rounded-full ${color}`} aria-hidden />
+      <span className="sr-only">{label}</span>
+    </span>
   )
 }
