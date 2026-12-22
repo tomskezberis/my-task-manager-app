@@ -243,6 +243,9 @@ export interface NewRule {
   enabled?: boolean
 }
 
+export type ViewMode = 'list' | 'board'
+export type SortBy = 'manual' | 'dueDate' | 'title'
+
 export interface TaskStore {
   boardId: BoardId
   sections: Section[]
@@ -256,6 +259,10 @@ export interface TaskStore {
   currentUser: string | null
   /** Task shown in the Task Drawer. */
   openTaskId: string | null
+  /** View settings, shared by List and Board views (local only, not synced). */
+  viewMode: ViewMode
+  showCompleted: boolean
+  sortBy: SortBy
 
   init: () => Promise<void>
   refresh: () => Promise<void>
@@ -278,6 +285,9 @@ export interface TaskStore {
   /** Opens the Task Drawer and clears the unread dot. */
   openTask: (id: string) => void
   closeTask: () => void
+  setViewMode: (mode: ViewMode) => void
+  setShowCompleted: (show: boolean) => void
+  setSortBy: (sortBy: SortBy) => void
   /** Adds an unread task "assigned by a teammate" to the top of Recently assigned. */
   simulateAssignedTask: () => string
 
@@ -327,6 +337,9 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     syncError: null,
     currentUser: readCurrentUser(),
     openTaskId: null,
+    viewMode: 'list',
+    showCompleted: false,
+    sortBy: 'manual',
 
     // -- Loading -------------------------------------------------------------
 
@@ -557,6 +570,9 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
     },
 
     closeTask: () => set({ openTaskId: null }),
+    setViewMode: (viewMode) => set({ viewMode }),
+    setShowCompleted: (showCompleted) => set({ showCompleted }),
+    setSortBy: (sortBy) => set({ sortBy }),
 
     simulateAssignedTask: () => {
       const { boardId, currentUser, tasks } = get()
@@ -666,5 +682,25 @@ export const sortSections = (sections: Section[]) => [...sections].sort(byPositi
 
 export const tasksInSection = (tasks: Task[], sectionId: string) =>
   tasks.filter((t) => t.section_id === sectionId).sort(byPosition)
+
+/** Tasks for one section as shown on screen: filtered by showCompleted, ordered by sortBy. */
+export function visibleTasksInSection(
+  tasks: Task[],
+  sectionId: string,
+  { showCompleted, sortBy }: { showCompleted: boolean; sortBy: SortBy },
+): Task[] {
+  const list = tasksInSection(tasks, sectionId).filter((t) => showCompleted || !t.is_completed)
+  if (sortBy === 'title') return list.sort((a, b) => a.title.localeCompare(b.title))
+  if (sortBy === 'dueDate') {
+    // Tasks without a due date go last; ties keep manual order (sort is stable).
+    return list.sort((a, b) => {
+      if (a.due_date === b.due_date) return 0
+      if (!a.due_date) return 1
+      if (!b.due_date) return -1
+      return a.due_date < b.due_date ? -1 : 1
+    })
+  }
+  return list
+}
 
 export const selectUnreadCount = (s: TaskStore) => s.tasks.filter((t) => t.is_unread).length

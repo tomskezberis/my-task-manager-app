@@ -1,35 +1,66 @@
-import { useState } from 'react'
-import reactLogo from './assets/react.svg'
-import viteLogo from '/vite.svg'
-import './App.css'
+import { useEffect } from 'react'
+import { CircleExclamationPoint, Columns3, LoaderCircle, RefreshCw } from 'lucide-react'
+import Header from './components/Header'
+import ListView from './components/ListView'
+import { useTaskStore } from './store/useTaskStore'
 
-function App() {
-  const [count, setCount] = useState(0)
+export default function App() {
+  const init = useTaskStore((s) => s.init)
+  const status = useTaskStore((s) => s.status)
+  const error = useTaskStore((s) => s.error)
+  const boardId = useTaskStore((s) => s.boardId)
+  const viewMode = useTaskStore((s) => s.viewMode)
 
-  return (
-    <>
-      <div>
-        <a href="https://vite.dev" target="_blank">
-          <img src={viteLogo} className="logo" alt="Vite logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <h1>Vite + React</h1>
-      <div className="card">
-        <button onClick={() => setCount((count) => count + 1)}>
-          count is {count}
-        </button>
-        <p>
-          Edit <code>src/App.tsx</code> and save to test HMR
+  useEffect(() => {
+    void init()
+  }, [init])
+
+  if (status === 'idle' || status === 'loading') {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 text-neutral-500">
+        <LoaderCircle className="size-6 animate-spin" aria-hidden />
+        <p className="text-sm">
+          Loading board <span className="font-mono">{boardId}</span>…
         </p>
       </div>
-      <p className="read-the-docs">
-        Click on the Vite and React logos to learn more
-      </p>
-    </>
+    )
+  }
+
+  if (status === 'error') {
+    return (
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div role="alert" className="w-full max-w-md rounded-lg border border-red-200 bg-white p-6 shadow-sm">
+          <div className="flex items-center gap-2 text-red-700">
+            <CircleExclamationPoint className="size-5" aria-hidden />
+            <h1 className="font-semibold">Couldn't load this board</h1>
+          </div>
+          <p className="mt-2 text-sm break-words text-neutral-600">{error}</p>
+          <button
+            type="button"
+            onClick={() => void init()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-neutral-700"
+          >
+            <RefreshCw className="size-4" aria-hidden />
+            Try again
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="min-h-screen">
+      <Header />
+      <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
+        {viewMode === 'list' ? (
+          <ListView />
+        ) : (
+          <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-neutral-300 bg-white py-16 text-neutral-500">
+            <Columns3 className="size-6" aria-hidden />
+            <p className="text-sm">Board view isn't built yet. Switch back to List to see your tasks.</p>
+          </div>
+        )}
+      </main>
+    </div>
   )
 }
-
-export default App

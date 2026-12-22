@@ -49,6 +49,10 @@ create index if not exists rules_board_idx    on public.rules (board_id, positio
 
 -- No login: the anon key may read and write every board.
 -- Anyone who has the app URL and a board slug can see and change that board.
+-- Newer Supabase projects don't grant table access to `anon` automatically,
+-- so grant it explicitly (RLS policies below still apply on top of this).
+grant select, insert, update, delete on public.sections, public.tasks, public.rules to anon;
+
 alter table public.sections enable row level security;
 alter table public.tasks    enable row level security;
 alter table public.rules    enable row level security;
