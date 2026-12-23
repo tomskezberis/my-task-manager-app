@@ -12,7 +12,7 @@ and everyone who opens that link works on the same tasks.
   **Simulate assigned task** button, which adds a sample; setting the assignee on a task doesn't send
   it there.
 - **Projects.** A task can be in none, one or several. A task in no project shows a Private badge
-  and appears only in My Tasks.
+  and appears only in My Tasks. Renaming a project updates all its tasks.
 - **Automation rules**, such as "when the due date is today, move to Do today". They run when the
   board loads and when a task is added or edited. The first matching rule wins.
 - **Repeating tasks**: daily, weekly on chosen days, monthly on a date, the last day or a weekday such

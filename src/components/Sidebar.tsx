@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { BookOpen, FolderPlus, House, PanelLeftClose, Settings, Trash } from 'lucide-react'
+import { BookOpen, FolderPlus, House, PanelLeftClose, Pencil, Settings, Trash } from 'lucide-react'
 import { activeProjectOf, allProjectNames, useTaskStore } from '../store/useTaskStore'
 import type { ActiveView } from '../types/task'
 import { projectDotColor } from '../utils/projectColor'
@@ -244,8 +244,35 @@ function ProjectItem({
   const t = useT()
   const tasks = useTaskStore((s) => s.tasks)
   const deleteProject = useTaskStore((s) => s.deleteProject)
+  const renameProject = useTaskStore((s) => s.renameProject)
   const [confirming, setConfirming] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  /** A new name that was refused because another project has it. */
+  const [takenName, setTakenName] = useState<string | null>(null)
+  const startRenaming = () => {
+    setTakenName(null)
+    setConfirming(false)
+    setRenaming(true)
+  }
   const tagged = useMemo(() => tasks.filter((t) => t.projects.includes(name)).length, [tasks, name])
+
+  if (renaming) {
+    return (
+      <li className="flex items-center gap-1.5 py-0.5 pl-3 pr-1">
+        <span className={`size-2.5 shrink-0 rounded-full ${projectDotColor(name)}`} aria-hidden />
+        <InlineInput
+          initial={name}
+          ariaLabel={t('sidebar.renameProjectNamed', { name })}
+          className="text-sm"
+          onSubmit={(newName) => {
+            if (!renameProject(name, newName)) setTakenName(newName)
+            setRenaming(false)
+          }}
+          onCancel={() => setRenaming(false)}
+        />
+      </li>
+    )
+  }
 
   return (
     <li>
@@ -257,6 +284,7 @@ function ProjectItem({
         <button
           type="button"
           onClick={onOpen}
+          onDoubleClick={startRenaming}
           aria-current={active ? 'page' : undefined}
           className={`flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left text-sm ${
             active ? 'font-medium text-neutral-900' : 'text-neutral-700'
@@ -265,6 +293,16 @@ function ProjectItem({
           <span className={`ml-1 size-2.5 shrink-0 rounded-full ${projectDotColor(name)}`} aria-hidden />
           <span className="min-w-0 flex-1 truncate">{name}</span>
           {count > 0 && <span className="text-xs tabular-nums text-neutral-400 group-hover:hidden">{count}</span>}
+        </button>
+        {/* Touch screens have no hover, so the pencil is always there. */}
+        <button
+          type="button"
+          onClick={startRenaming}
+          aria-label={t('sidebar.renameProjectNamed', { name })}
+          title={t('common.rename')}
+          className="hidden rounded p-1 text-neutral-400 hover:bg-neutral-200/60 hover:text-neutral-800 group-hover:block focus:block pointer-coarse:block"
+        >
+          <Pencil className="size-3.5" aria-hidden />
         </button>
         <button
           type="button"
@@ -276,6 +314,12 @@ function ProjectItem({
           <Trash className="size-3.5" aria-hidden />
         </button>
       </div>
+
+      {takenName && (
+        <p role="alert" className="mx-1 mt-1 mb-2 rounded-md bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+          {t('sidebar.nameTaken', { name: takenName })}
+        </p>
+      )}
 
       {confirming && (
         <div className="mx-1 mt-1 mb-2 rounded-md bg-red-50 px-2.5 py-2 text-xs text-red-900">

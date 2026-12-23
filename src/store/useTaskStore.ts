@@ -375,6 +375,11 @@ export interface TaskStore {
    * and returns its name. Returns null for an empty name.
    */
   createProject: (name: string) => string | null
+  /**
+   * Renames the project on every task and rule that uses it. Returns false, changing nothing, if
+   * another project already has the name: joining two projects couldn't be undone.
+   */
+  renameProject: (name: string, newName: string) => boolean
   /** Removes the project and its tag from every task. The tasks themselves are kept. */
   deleteProject: (name: string) => void
   setViewMode: (mode: ViewMode) => void
@@ -848,6 +853,51 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         db.from('projects').upsert(row, { onConflict: 'board_id,name', ignoreDuplicates: true }),
       )
       return name
+    },
+
+    renameProject: (name, raw) => {
+      const clean = raw.trim().replace(/\s+/g, ' ')
+      if (!clean || clean === name) return true
+      const { boardId, tasks, rules, projectRows, activeView } = get()
+      const taken = allProjectNames(tasks, projectRows).some(
+        (p) => p !== name && p.toLowerCase() === clean.toLowerCase(),
+      )
+      if (taken) return false
+
+      const updated_at = nowIso()
+      const renamed = tasks
+        .filter((t) => t.projects.includes(name))
+        .map((t) => ({ ...t, projects: t.projects.map((p) => (p === name ? clean : p)), updated_at }))
+      const changedRules = rules.flatMap((r) =>
+        r.condition.type === 'has_project' && r.condition.project === name
+          ? [{ ...r, condition: { ...r.condition, project: clean } }]
+          : [],
+      )
+      const taskById = new Map(renamed.map((t) => [t.id, t]))
+      const ruleById = new Map(changedRules.map((r) => [r.id, r]))
+      set((s) => ({
+        tasks: s.tasks.map((t) => taskById.get(t.id) ?? t),
+        rules: s.rules.map((r) => ruleById.get(r.id) ?? r),
+        projectRows: s.projectRows.map((r) => (r.name === name ? { ...r, name: clean } : r)),
+        activeView:
+          typeof activeView === 'object' && activeView.project === name ? { project: clean } : activeView,
+      }))
+      // The saved project first: the database refuses a name someone else has just used, and then
+      // no task has been touched yet.
+      sync('sync.renameProject', async (db) => {
+        const { error } = await db
+          .from('projects')
+          .update({ name: clean })
+          .eq('board_id', boardId)
+          .eq('name', name)
+        if (error) return { error }
+        if (renamed.length > 0) {
+          const { error } = await db.from('tasks').upsert(renamed)
+          if (error) return { error }
+        }
+        return changedRules.length > 0 ? db.from('rules').upsert(changedRules) : { error: null }
+      })
+      return true
     },
 
     deleteProject: (name) => {
