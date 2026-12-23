@@ -288,6 +288,35 @@ describe('projects and visible tasks', () => {
     expect(store.state().projectRows).toEqual([])
   })
 
+  it('renames a project on its tasks, its rules and in the open view', async () => {
+    server.put('projects', { id: 'p', board_id: BOARD, name: 'Launch', created_at: '2026-03-01T08:00:00.000Z' })
+    server.put('rules', rule('r', { type: 'has_project', project: 'Launch' }, moveTo('later')))
+    const store = await openBoard(
+      task('a', 'later', { projects: ['Ops', 'Launch'] }),
+      task('b', 'later', { projects: ['Ops'] }),
+    )
+    store.state().setActiveView({ project: 'Launch' })
+    expect(store.state().renameProject('Launch', '  Big  launch ')).toBe(true)
+    expect(store.state().activeView).toEqual({ project: 'Big launch' })
+    await settle()
+    expect(store.state().syncError).toBeNull()
+    expect(server.row('projects', 'p')!.name).toBe('Big launch')
+    expect(server.row('tasks', 'a')!.projects).toEqual(['Ops', 'Big launch'])
+    expect(server.row('tasks', 'b')!.projects).toEqual(['Ops'])
+    expect(server.row('rules', 'r')!.condition).toEqual({ type: 'has_project', project: 'Big launch' })
+  })
+
+  it('refuses a name another project has, but allows changing only the case', async () => {
+    const store = await openBoard(task('a', 'later', { projects: ['Launch', 'Ops'] }))
+    expect(store.state().renameProject('Launch', 'ops')).toBe(false)
+    expect(store.state().renameProject('Launch', '  ')).toBe(true)
+    await settle()
+    expect(server.writes()).toEqual([])
+    expect(store.state().renameProject('Launch', 'LAUNCH')).toBe(true)
+    await settle()
+    expect(server.row('tasks', 'a')!.projects).toEqual(['LAUNCH', 'Ops'])
+  })
+
   it('deletes a project without deleting its tasks', async () => {
     const store = await openBoard(task('a', 'later', { projects: ['Launch', 'Ops'] }))
     store.state().setActiveView({ project: 'Launch' })

@@ -7,6 +7,7 @@ import { requireSupabase } from '../lib/supabase'
 import { applyTheme, readThemePreference, writeThemePreference, type ThemePreference } from '../lib/theme'
 import { applyLanguage, readLanguage, writeLanguage } from '../i18n/language'
 import type { Language, TranslationKey } from '../i18n/translations'
+import { buildNextTask, firstDueDate, forgetHome, isUntouchedNext, nextTaskId } from '../utils/repeat'
 import { evaluateRules } from '../utils/ruleEngine'
 import type {
   BoardId,
@@ -374,6 +375,11 @@ export interface TaskStore {
    * and returns its name. Returns null for an empty name.
    */
   createProject: (name: string) => string | null
+  /**
+   * Renames the project on every task and rule that uses it. Returns false, changing nothing, if
+   * another project already has the name: joining two projects couldn't be undone.
+   */
+  renameProject: (name: string, newName: string) => boolean
   /** Removes the project and its tag from every task. The tasks themselves are kept. */
   deleteProject: (name: string) => void
   setViewMode: (mode: ViewMode) => void
@@ -493,6 +499,22 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
   const upsertTasks = (label: SyncAction, rows: Task[]) => {
     if (rows.length > 0) sync(label, (db) => db.from('tasks').upsert(rows))
   }
+
+  /**
+   * The follow-ups of repeating tasks that are being completed, leaving out any already on the
+   * board. Pass the tasks as they were before completion, so each follow-up copies an open task.
+   */
+  const followUps = (completing: Task[]): Task[] => {
+    const { tasks, sections } = get()
+    const sectionIds = new Set(sections.map((s) => s.id))
+    return completing
+      .map((t) => buildNextTask(t, tasks, sectionIds, new Date()))
+      .filter((next): next is Task => !!next && !tasks.some((t) => t.id === next.id))
+  }
+
+  /** Saves follow-ups. Someone else completing the same task may have added them already. */
+  const insertFollowUps = (db: SupabaseClient, rows: Task[]) =>
+    db.from('tasks').upsert(rows, { onConflict: 'id', ignoreDuplicates: true })
 
   const intakeSection = () => get().sections.find((s) => s.is_locked)
 
@@ -696,9 +718,51 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
       }
       // A finished task needs no attention, so it shouldn't keep the unread dot or the "new" badge.
       if (full.is_completed && task.is_unread) full.is_unread = false
-      set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, ...full } : t)) }))
-      sync('sync.updateTask', (db) => db.from('tasks').update(full).eq('id', id))
-      get().runRules([id])
+
+      // A repeat always has a due date to count from.
+      if (patch.repeat) {
+        const home_section_id = task.repeat?.home_section_id
+        if (home_section_id) full.repeat = { ...patch.repeat, home_section_id }
+        if (!(patch.due_date ?? task.due_date)) full.due_date = firstDueDate(patch.repeat, new Date())
+      } else if (patch.due_date === null && task.repeat) {
+        full.repeat = null
+      }
+
+      const added = full.is_completed && !task.is_completed ? followUps([{ ...task, ...patch }]) : []
+      // Reopening takes back the follow-up, unless someone has already worked on it. In that case
+      // the follow-up carries on repeating and this task stops, so there is never a second series.
+      let takenBack: Task | undefined
+      if (full.is_completed === false && task.is_completed && task.repeat) {
+        const next = get().tasks.find((t) => t.id === nextTaskId(id))
+        if (next && isUntouchedNext(next, task)) takenBack = next
+        else if (next) full.repeat = null
+      }
+
+      set((s) => ({
+        tasks: [
+          ...s.tasks.filter((t) => t !== takenBack).map((t) => (t.id === id ? { ...t, ...full } : t)),
+          ...added,
+        ],
+      }))
+      // One write that stops at the first failure: a repeating task is never completed unless its
+      // follow-up is saved.
+      sync('sync.updateTask', async (db) => {
+        if (added.length > 0) {
+          const { error } = await insertFollowUps(db, added)
+          if (error) return { error }
+        }
+        if (takenBack) {
+          // Leaves the follow-up alone if someone else has just changed it.
+          const { error } = await db
+            .from('tasks')
+            .delete()
+            .eq('id', takenBack.id)
+            .eq('updated_at', takenBack.updated_at)
+          if (error) return { error }
+        }
+        return db.from('tasks').update(full).eq('id', id)
+      })
+      get().runRules([id, ...added.map((t) => t.id)])
     },
 
     toggleTaskComplete: (id) => {
@@ -725,7 +789,9 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         .filter((t) => t.section_id === toSectionId && t.id !== id)
         .sort(byPosition)
       const index = Math.max(0, Math.min(toIndex, target.length))
-      target.splice(index, 0, { ...task, section_id: toSectionId })
+      const moved: Task = { ...task, section_id: toSectionId }
+      if (task.repeat && fromSectionId !== toSectionId) moved.repeat = forgetHome(task.repeat)
+      target.splice(index, 0, moved)
 
       const source =
         fromSectionId === toSectionId
@@ -787,6 +853,51 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
         db.from('projects').upsert(row, { onConflict: 'board_id,name', ignoreDuplicates: true }),
       )
       return name
+    },
+
+    renameProject: (name, raw) => {
+      const clean = raw.trim().replace(/\s+/g, ' ')
+      if (!clean || clean === name) return true
+      const { boardId, tasks, rules, projectRows, activeView } = get()
+      const taken = allProjectNames(tasks, projectRows).some(
+        (p) => p !== name && p.toLowerCase() === clean.toLowerCase(),
+      )
+      if (taken) return false
+
+      const updated_at = nowIso()
+      const renamed = tasks
+        .filter((t) => t.projects.includes(name))
+        .map((t) => ({ ...t, projects: t.projects.map((p) => (p === name ? clean : p)), updated_at }))
+      const changedRules = rules.flatMap((r) =>
+        r.condition.type === 'has_project' && r.condition.project === name
+          ? [{ ...r, condition: { ...r.condition, project: clean } }]
+          : [],
+      )
+      const taskById = new Map(renamed.map((t) => [t.id, t]))
+      const ruleById = new Map(changedRules.map((r) => [r.id, r]))
+      set((s) => ({
+        tasks: s.tasks.map((t) => taskById.get(t.id) ?? t),
+        rules: s.rules.map((r) => ruleById.get(r.id) ?? r),
+        projectRows: s.projectRows.map((r) => (r.name === name ? { ...r, name: clean } : r)),
+        activeView:
+          typeof activeView === 'object' && activeView.project === name ? { project: clean } : activeView,
+      }))
+      // The saved project first: the database refuses a name someone else has just used, and then
+      // no task has been touched yet.
+      sync('sync.renameProject', async (db) => {
+        const { error } = await db
+          .from('projects')
+          .update({ name: clean })
+          .eq('board_id', boardId)
+          .eq('name', name)
+        if (error) return { error }
+        if (renamed.length > 0) {
+          const { error } = await db.from('tasks').upsert(renamed)
+          if (error) return { error }
+        }
+        return changedRules.length > 0 ? db.from('rules').upsert(changedRules) : { error: null }
+      })
+      return true
     },
 
     deleteProject: (name) => {
@@ -904,13 +1015,26 @@ export const useTaskStore = create<TaskStore>()((set, get) => {
             maxPosition(tasks.filter((t) => t.section_id === sectionId)) + 1
           next.position = pos
           nextPosition.set(sectionId, pos + 1)
+          // Remember where a repeating task came from, so the next one doesn't start in "Do today".
+          if (task.repeat) {
+            next.repeat = { ...task.repeat, home_section_id: task.repeat.home_section_id ?? task.section_id }
+          }
         }
         return next
       })
 
+      const completing = new Set(effects.filter((e) => e.patch.is_completed).map((e) => e.taskId))
+      const added = followUps(tasks.filter((t) => completing.has(t.id)))
+
       const changedById = new Map(changed.map((t) => [t.id, t]))
-      set((s) => ({ tasks: s.tasks.map((t) => changedById.get(t.id) ?? t) }))
-      upsertTasks('sync.applyRules', changed)
+      set((s) => ({ tasks: [...s.tasks.map((t) => changedById.get(t.id) ?? t), ...added] }))
+      sync('sync.applyRules', async (db) => {
+        if (added.length > 0) {
+          const { error } = await insertFollowUps(db, added)
+          if (error) return { error }
+        }
+        return db.from('tasks').upsert(changed)
+      })
       return result
     },
 

@@ -12,9 +12,11 @@ and everyone who opens that link works on the same tasks.
   **Simulate assigned task** button, which adds a sample; setting the assignee on a task doesn't send
   it there.
 - **Projects.** A task can be in none, one or several. A task in no project shows a Private badge
-  and appears only in My Tasks.
+  and appears only in My Tasks. Renaming a project updates all its tasks.
 - **Automation rules**, such as "when the due date is today, move to Do today". They run when the
   board loads and when a task is added or edited. The first matching rule wins.
+- **Repeating tasks**: daily, weekly on chosen days, monthly on a date, the last day or a weekday such
+  as the last Wednesday, yearly, or a number of days after completion. Completing one adds the next. Dates that were missed are skipped.
 - **Live updates.** Changes made by others appear without a refresh.
 - Light and dark themes, English and Latvian, and a user guide inside the app.
 
@@ -50,7 +52,9 @@ You need Node.js 22 or newer and a [Supabase](https://supabase.com) project.
    3. [`supabase/board-access/02-lock-down.sql`](supabase/board-access/02-lock-down.sql)
 
    If the database is already in use, follow the
-   [board access runbook](supabase/board-access/README.md) instead.
+   [board access runbook](supabase/board-access/README.md) instead. A database created before
+   repeating tasks also needs
+   [`supabase/repeating-tasks/01-add-repeat.sql`](supabase/repeating-tasks/01-add-repeat.sql).
 
 3. Create a file named `.env` in the project folder. Git ignores it.
 
@@ -98,6 +102,7 @@ React, TypeScript, Vite, Tailwind CSS v4, Zustand, dnd-kit and Supabase.
 | --- | --- |
 | `src/store/useTaskStore.ts` | All state changes. They show at once, then save to Supabase |
 | `src/utils/ruleEngine.ts` | Decides which rules apply, with no side effects |
+| `src/utils/repeat.ts` | Works out the next date and task of a repeating task |
 | `src/lib/` | Board name, Supabase client, live updates and theme |
 | `src/components/` | The screens |
 | `src/i18n/` | English and Latvian text, and the user guide |

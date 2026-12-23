@@ -24,6 +24,7 @@ create table if not exists public.tasks (
   description  text not null default '',
   position     double precision not null default 0,
   due_date     date,
+  repeat       jsonb,
   is_completed boolean not null default false,
   completed_at timestamptz,
   projects     text[] not null default '{}',

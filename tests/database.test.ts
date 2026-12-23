@@ -2,6 +2,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../supabase/schema.sql?raw'
+import addRepeat from '../supabase/repeating-tasks/01-add-repeat.sql?raw'
 import addSignal from '../supabase/board-access/01-add-board-signal.sql?raw'
 import lockDown from '../supabase/board-access/02-lock-down.sql?raw'
 import undoSignal from '../supabase/board-access/undo-01-board-signal.sql?raw'
@@ -188,5 +189,17 @@ describe('running and undoing the scripts', () => {
     expect(await streamed()).toBe(4)
     await pg.exec(undoSignal)
     expect((await as(null, 'select id from sections')).rows).toEqual([{ id: 'board-a-sections' }])
+  })
+
+  it('adds the repeat column to a database in use, keeping its tasks and access rules', async () => {
+    for (const script of [addSignal, lockDown]) await pg.exec(script)
+    await pg.exec('alter table tasks drop column repeat') // As it was before repeating tasks.
+    await pg.exec(insertInto.sections('board-a', 'board-a-sections') + ';' + insertInto.tasks('board-a', 'old'))
+    for (const script of [addRepeat, addRepeat]) await pg.exec(script)
+    await as('board-a', `update tasks set repeat = '{"type":"daily"}' where id = 'old'`)
+    expect((await as('board-a', 'select id, repeat from tasks')).rows).toEqual([
+      { id: 'old', repeat: { type: 'daily' } },
+    ])
+    expect((await as('board-b', 'select id from tasks')).rows).toEqual([])
   })
 })
