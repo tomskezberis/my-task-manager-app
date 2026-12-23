@@ -13,6 +13,27 @@ export interface Section {
   created_at: string
 }
 
+/** Which weekday of the month: the 1st to 4th, or the last. */
+export type MonthNth = 1 | 2 | 3 | 4 | 'last'
+
+/**
+ * How a task repeats. Weekdays are 1 (Monday) to 7 (Sunday). `every: 2` means every second week
+ * or month; leaving it out means every one.
+ */
+export type Repeat = (
+  | { type: 'daily' }
+  | { type: 'weekly'; days: number[]; every?: number }
+  | { type: 'monthly_day'; day: number | 'last'; every?: number }
+  | { type: 'monthly_weekday'; nth: MonthNth; weekday: number; every?: number }
+  /** On the due date's day each year. */
+  | { type: 'yearly' }
+  /** Counted from the day the task is completed, not from its due date. */
+  | { type: 'after_completion'; days: number }
+) & {
+  /** Set by the store when a rule moves the task: the section where the next one starts. */
+  home_section_id?: string
+}
+
 export interface Task {
   id: string
   board_id: BoardId
@@ -23,6 +44,12 @@ export interface Task {
   position: number
   /** Calendar date as `yyyy-MM-dd`, or null when there is no due date. */
   due_date: string | null
+  /**
+   * Null or missing when the task doesn't repeat. Completing a repeating task adds the next one.
+   * New tasks leave it out, so that saving works on a database without the column
+   * (`supabase/repeating-tasks`).
+   */
+  repeat?: Repeat | null
   is_completed: boolean
   completed_at: string | null
   /** Empty array = Private task. Otherwise the project chips shown on the task. */

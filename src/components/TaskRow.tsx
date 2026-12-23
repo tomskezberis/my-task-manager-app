@@ -70,7 +70,7 @@ export default function TaskRow({ task, selected = false, sortable, overlay = fa
         <ProjectPills projects={task.projects} />
       </div>
 
-      <span className="flex w-24 shrink-0 justify-end">
+      <span className="flex min-w-28 shrink-0 justify-end">
         <DueDate task={task} />
       </span>
     </div>

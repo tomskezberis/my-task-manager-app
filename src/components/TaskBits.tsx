@@ -1,9 +1,10 @@
 import { differenceInCalendarDays, format, isThisYear, parseISO } from 'date-fns'
-import { Calendar, Check, Lock } from 'lucide-react'
+import { Calendar, Check, Lock, Repeat } from 'lucide-react'
 import { useDateLocale, useT } from '../i18n/useT'
 import { useTaskStore } from '../store/useTaskStore'
 import type { Task } from '../types/task'
 import { projectColor } from '../utils/projectColor'
+import { describeRepeat } from '../utils/repeat'
 
 /** Small pieces shared by TaskRow (List) and TaskCard (Board). */
 
@@ -91,9 +92,14 @@ export function DueDate({ task, className = '' }: { task: Task; className?: stri
         : 'text-neutral-500'
 
   return (
-    <span className={`inline-flex items-center gap-1 text-xs ${color} ${className}`}>
+    <span className={`inline-flex items-center gap-1 whitespace-nowrap text-xs ${color} ${className}`}>
       <Calendar className="size-3.5" aria-hidden />
       {text}
+      {task.repeat && !task.is_completed && (
+        <span role="img" aria-label={describeRepeat(task.repeat, t, locale)} title={describeRepeat(task.repeat, t, locale)}>
+          <Repeat className="size-3" aria-hidden />
+        </span>
+      )}
     </span>
   )
 }

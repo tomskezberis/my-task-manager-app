@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Calendar, Check, Columns3, Lock, Plus, Tag, Trash, UserRound, Users, X } from 'lucide-react'
+import { Calendar, Check, Columns3, Lock, Plus, Repeat, Tag, Trash, UserRound, Users, X } from 'lucide-react'
 import { sectionLabel } from '../i18n/translations'
 import { useT } from '../i18n/useT'
 import { allProjectNames, sortSections, useTaskStore } from '../store/useTaskStore'
 import type { Task } from '../types/task'
 import { projectColor } from '../utils/projectColor'
+import RepeatField from './RepeatField'
 
 const SLIDE_MS = 200
 
@@ -300,6 +301,13 @@ function DrawerBody({ task, onClose }: { task: Task; onClose: () => void }) {
                 )}
               </div>
             </Field>
+
+            {/* A completed task's follow-up is already on the board; change the repeat there. */}
+            {!task.is_completed && (
+              <Field icon={<Repeat className="size-4" aria-hidden />} label={t('repeat.label')} htmlFor="td-repeat" alignTop>
+                <RepeatField id="td-repeat" task={task} />
+              </Field>
+            )}
 
             <Field icon={<Columns3 className="size-4" aria-hidden />} label={t('drawer.section')} htmlFor="td-section">
               <select
